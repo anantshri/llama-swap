@@ -12,6 +12,146 @@ Long-form entries with full context live in
 
 ### Added
 
+- **Fleet tab** (issue #31): a new UI tab aggregating the configured
+  peers. The backend (`GET /api/fleet`, operator grant) probes each peer's
+  `/api/version` server-side with a short timeout — peer API keys and proxy
+  URLs never reach the browser (a failed catalog fetch's error text can
+  name the peer's host, same as the existing /api/peers endpoint) and
+  classifies peers as live llama-swap,
+  reachable upstream, or unreachable, and for live peers fetches their
+  stats and hardware snapshots. Rounds are cached a few seconds and run
+  concurrently. Cards show status, version, models, tokens and GPUs with
+  fleet totals over live peers. Tailcat-transport peers are not probed yet
+  (they show as unreachable).
+- **Tool & MCP call statistics** (issue #30): metered chat traffic now
+  records which tools the client offered (`tools[]`) and which tools the
+  model response called (non-streaming and streamed `tool_calls`,
+  accumulated per index). The Stats page gains a "Tools & MCP" section —
+  ranked tool calls with MCP-server/provider grouping, per-source totals
+  and most-called targets (a derived file path when the arguments carry
+  one; arguments themselves are never stored). Rows live in the store with
+  their own retention via `toolStatsMaxRows` (default 10000), independent
+  of `metricsMaxInMemory`. Served by `GET /api/metrics/tools`.
+- **Configurable request-body limit + passthrough hangup detection**
+  (upstream #1249, #1424): `maxRequestBodyMB` (default 250) replaces the
+  hard-coded 250 MB cap on model-dispatched POST bodies, and locally
+  dispatched passthrough requests (`/upstream`, `/comfyui`, `/audiocpp`)
+  read an HTTP/1.x body up to the limit before waiting on a model swap, so
+  a client that hangs up while its model loads no longer gets its request
+  forwarded anyway. Larger bodies and HTTP/2 stream as before; peers are
+  untouched.
+- **Capture deletion** (upstream #1431): `DELETE /api/captures/{id}` removes
+  a stored capture (204, idempotent); the Activity table's capture dialog
+  gains a Delete button and hides the View button for deleted captures
+  until the next refresh. Fork notes: {id} is the
+  activity row ID rather than upstream's capture-ID addressing (matching
+  the fork UI's convention), and a disabled captures config answers 503
+  instead of 404 so clients can tell "not deletable" from "already
+  gone".
+- **Activity graphs and diagnostics** (upstream #1435): the Activity page
+  gains window-based graphs (1h/12h/24h/7d/30d) driven by two new operator
+  endpoints — `GET /api/metrics/overview` (request/token buckets, model
+  share, hourly output-token heatmap) and `GET /api/metrics/diagnostics`
+  (cache/draft/reasoning ratios, request latency, prompt-size speed
+  summaries, route/task status groups, per-model cards). Both accept
+  repeated `?model=` scoping. The fork renders them with a hand-written
+  vanilla-JS/SVG component (upstream uses Svelte); store contracts and the
+  SQLite implementations were already in place.
+- **Realtime proxying** (upstream #1299/#1310): `GET /v1/realtime` upgrades to
+  a websocket and tunnels to the model's server; the connection is tapped
+  (read-only) to file one activity row per session — tokens from
+  `response.done` usage, session ID, reply count and audio-seconds in
+  metadata. Clients name the model via `?model=` or the first
+  `session.update` event, with upstream's deferred-model tests ported
+  (timeout, ping/close handling, unknown-model error, disconnect cancel).
+  The grant-aware `/v1/models` listing now filters
+  models, aliases, selectors, pinned names and peer entries by the request's
+  model grants, matching upstream's auth semantics.
+- **New upstream metric support** (upstream #1369, #1288, #1377): FastFlowLM
+  throughput rates (`usage.prefill_speed_tps` / `usage.decoding_speed_tps`,
+  fallback), Hipfire explicit rates (`timings.prefill_tok_s` /
+  `decode_tok_s`, overriding llama-server timings, overridden by vLLM
+  metrics; `latency_ms` raises the duration), and 1Cat-vLLM phase durations
+  (`usage.timings.prefill_s` / `decode_s`, filling unknown rates). Automatic
+  capability detection (`capcompat`) recognises both servers from their
+  `/v1/models` `owned_by`. A shape gate stops the llama-server timings
+  reader from clobbering token counts when a foreign timings block appears.
+- **Cleaner audio activity records** (upstream #1393): explicitly non-JSON
+  responses (`audio/wav`, `text/plain`, images — anything MIME-parseable
+  that is not JSON) are recorded with minimal metrics and no invalid-JSON
+  warning; a missing Content-Type — or one that fails MIME parsing — keeps
+  the parse attempt. (#1399's vLLM prefill-rate fix needs no port here —
+  this fork never subtracted queue time from TTFT.)
+- **`busyCheck`** (upstream PR #1253): keep a model loaded while its
+  upstream reports unfinished work no open HTTP request represents — a
+  queued ComfyUI job, for example. A per-model `busyCheck` block polls a
+  JSON endpoint (`endpoint` + `fields`) once a second and right after every
+  proxied request; while busy a swap queues instead of evicting and the TTL
+  holds off; optional `hold` seconds grace after the queue empties lets
+  clients fetch results; a dead endpoint releases the model after a few
+  failed polls; explicit Unload still stops it. Requests deferred by a busy
+  model retry on a one-second scheduler tick.
+- **`hooks.on_unload.restore`** (upstream PR #1301): after any model stops
+  (unload, ttl, eviction, crash) and no other model has stopped for
+  `hooks.on_unload.delay` seconds (default 30), each `restore` model that is
+  not running is loaded again, in order — but only if loading it evicts
+  nothing, so a model someone requested is never displaced and queued
+  requests always go first. A burst of stops debounces into one pass; a pass
+  waits at most `healthCheckTimeout` + 30s per model so a silent upstream
+  cannot block later restores; unknown names in `restore` fail the config
+  load. Built on a new internal no-evict admission path: internal warm-up
+  requests are rejected with 409 `ErrWouldEvict` instead of evicting.
+  (Adapted: the resume-from-pause trigger is upstream-only — this fork does
+  not carry pause/resume #1273.)
+- **Disabled models** (upstream PR #738, redesigned for this fork): a
+  `disabled: true` model cannot be loaded or requested — starts are refused,
+  requests get 403 `model is disabled` (aliases included), management
+  unloads return 403, it is excluded from `/v1/models` and the ollama
+  listing, preloading and restore skip it with a warning, it never appears
+  in the running list, and `modelStatus` reports `state: "disabled"` with a
+  `disabled: true` flag so the UI greys it out and hides the Load/Unload
+  button. Useful for switching a model off without deleting its config.
+- **`-print-config` flag** (upstream PR #1512): prints the resolved config —
+  macros expanded, `${PORT}` filled in, credentials redacted — then exits.
+  Takes `.` for everything or a dotted path for one part
+  (`models.qwen2.5.cmd` works even though the ID contains a dot). Loading
+  runs the same checks as `-validate`, so it covers validation too; macro
+  declarations are omitted so a credential in an innocently named macro is
+  never printed. (Adapted: the upstream auth-hooks pre-check is not carried
+  — this fork does not include the upstream auth subsystem.)
+- **Credential stripping on outbound proxying** (upstream #1494): new
+  `models.*.disablePassthroughAuth` removes the client's `Authorization` and
+  `x-api-key` headers before a request reaches the upstream (off by default,
+  so the local-model default is unchanged), and new
+  `peers.*.enablePassthroughAuth` controls whether a client's credentials are
+  forwarded to a peer — peer forwarding is now opt-in, which is a deliberate
+  default change: peer requests no longer carry the client's key unless
+  configured.
+- **wol-proxy `-broadcast`, `make native`**: wol-proxy gains `-broadcast`
+  to target a directed broadcast address on multi-homed hosts (upstream
+  #1504); `make native` builds for the current host (upstream PR #1050).
+  (The `hooks.on_unload.restore`, busyCheck, Open WebUI unload and disabled
+  models features listed here as queued have since landed — see the batch-3
+  and batch-4 Added entries.)
+- **Preload ordering on config reload** (upstream PR #1496): a config reload
+  now shuts the old server down (and closes a replaced store) *before*
+  preloading on the replacement, so old upstream processes release their
+  ports and GPUs first (#1495). Preload runs once per server, is skipped
+  after shutdown begins, and Shutdown waits for an in-flight preload to
+  finish.
+- **Stop/unload timeouts honored when aborting a start** (upstream PR
+  #1475): tearing down a child after a failed start uses the caller's stop
+  timeout (bounded below by the larger of `unloadTimeout` and a 5s default)
+  instead of a hardcoded 5s grace, so short timeouts escalate promptly and
+  long graceful exits complete.
+- **Config secret redaction hardening** (upstream PR #1512): `RedactedYAML`
+  redacts *before* path selection, so `-print-config models.m1.env` still
+  hides secrets; paths may address keys containing dots (`models.qwen2.5`);
+  model IDs that merely look like credential words (`tokenizer`) are no
+  longer blanked; cmd/cmdStop redaction became word-based (shlex-style
+  parsing) so `--tokenizer-path` stays readable while `--token`,
+  `--api-key`, `HF_TOKEN=…` and `AUTHORIZATION=Bearer …` are hidden; the
+  `auth` word now flags env entries too.
 - **oMLX upstream guide and config example**: new KB article
   `guides/upstreams/omlx` explaining why the stock `mlx-lm server` leaves
   Activity prompt/generation speeds unknown (usage carries token counts only,
@@ -164,8 +304,164 @@ Long-form entries with full context live in
    rates) plus a "Compact large numbers" toggle that compresses Stats-page
    token/request counts to M/B/T suffixes with exact values on hover.
 
+### Added
+
+- **Inference locking / pause-resume** (upstream #1521, #1273): pause all
+  inference or individual models via `POST /api/models/pause[/model]` and
+  resume via `POST /api/models/resume[/model]`; locks persist in the store's
+  key-value table across restarts and reloads. Locked models refuse
+  dispatch and upstream passthrough with 503, the start gate refuses swaps,
+  preloading and restore skip locked models, and the pause state streams to
+  the UI via a `pauseChanged` SSE event.
+- **Peer model catalogs** (upstream #1363): peers fetch their model list
+  (`peers.*.catalog`: path, refresh seconds, limit, transitive toggle) so
+  `add <regex>`/`remove <regex>` rules can discover models beyond literal
+  IDs. A peer with no models list discovers everything it serves; peers
+  with only literal models still fetch the catalog to attach metadata to
+  their models. Catalogs persist in the store's key-value table, refresh
+  on a loop and on demand (`POST /api/peers/{peer}/refresh`), and their
+  models appear in `/v1/models` with the peer's own name, description,
+  context length and capabilities carried through (`meta.llamaswap.type:
+  peer`). New `/api/peers` endpoint reports per-peer model counts and
+  discovery state.
+- **Pluggable performance monitors** (upstream #1382): `performance.monitors`
+  config lists the monitors to run (sysmon, nvidia-smi, rocm-smi, lactd,
+  mactop, ioreg, d3dkmt, sysfs, xpu-smi; empty auto-detects by platform),
+  each with per-monitor `every`/`disableIdlePause` overrides and settings;
+  a Controller runs them, merges readings per device, and keeps an hour of
+  history. The fork's sysfs GPU monitor lives on as
+  `perf/monitor/sysfs_linux.go`; `/api/performance` and `/metrics` keep
+  serving the fork's existing response shapes so the vanilla UI is
+  unchanged.
+- **Auth hooks, grants and UI sign-in sessions** (upstream #1420, #1428,
+  #1429, #1449, #1453, #1492, #1497, #1506, #1510): the fork's `apiKeys`
+  gate is replaced by upstream's auth-hook chain — `auth:` blocks compose
+  authFile (with hashed `sha256:` keys), apiKeys, anonymous and allow hooks;
+  `grants:` blocks add model/inference/operator/upstream/skipCapture/
+  allowHeaderFlag grants by source IP, key name, header, tailcat node or
+  `when:` expressions. The web UI signs in with an API key over a
+  cookie-based browser session (`ui.session`: ttl, maxLifetime, secret —
+  TTL default 168h, max lifetime 720h, secret ≥ 32 chars), with sign-out,
+  renewal-on-activity, and sign-in rate limiting. Route access is
+  grant-based: inference endpoints need `inference` + a matching `model`
+  grant, the UI API needs `operator`, upstream passthroughs need
+  `upstream` + `model`. `apiKeys:` keeps working unchanged (converted to a
+  single apiKeys hook granting full access); `-validate` now builds the
+  auth hooks too. The fork's vanilla UI gains a sign-in gate page.
+
+### Changed
+
+- **Usage parsing ported to upstream's `internal/server/usage` package**
+  (upstream #1292 final state, completing batch 5): token/usage extraction
+  moved out of `metrics.go` into 15 upstream-specific extractors
+  (llama-server, vLLM, TabbyAPI, oMLX, kyojin, radiance, halogen, hipfire,
+  FastFlowLM, tensorfold, gufo, crucible, Anthropic, OpenAI, auto), each
+  with upstream's own 295-test suite and fixtures. The extractor is picked
+  from the request's detected upstream: local models via capcompat
+  detection (new `capcompat.Service.Upstream`), peers via their proxy host
+  (`hint.ForURL`); unknown upstreams use the auto extractor that reads
+  every format. The fork's wall-clock prompt-rate fallback for
+  zero-output/embedding requests (upstream PR #1231, unmerged) is preserved
+  as a post-extract step, as is the quiet handling of non-JSON responses.
+  The inline `parseMetrics`/`buildMetrics`/`processStreamingResponse`
+  parser (~300 lines) and its test suite were removed — superseded by the
+  package's own tests.
+
+- **Store ported to upstream's repository architecture** (upstream #1122,
+  #1294, #1486, #1292-hint, adapted): `internal/store` is now the contracts
+  package (`Store` interface, `ActivityRepository`, `CaptureRepository`,
+  `KeyValueRepository`, `CacheRepository`); the concrete backend lives in
+  `internal/store/sqlite` with its own migration chain, a read/write
+  connection-pool split (#1486: activity reads no longer stall writes), and
+  a separate captures database. Fork adaptations: the Stats-page rollups
+  (per-model totals/averages/time range) and single-row `Get` are carried as
+  repository extensions; pinned captures survive as flag-based pins in the
+  captures database (never pruned, instead of copied blobs); a startup
+  migration imports the legacy `pinned_captures` blobs; the migration chain
+  upgrades pre-port databases in place (new columns task/route/peer_id/
+  reasoning_tokens/capture_id/draft_rounds/prompt_ms/decode_ms/queue_ms/
+  cache_restore_ms, key_values table, pins table).
+- **Captures persist on disk**: new `store.persistCaptures` config keeps
+  request/response captures in `<path>_captures` (size-bounded pruning via
+  `captureBuffer`); every activity row records its capture ID. Without the
+  flag, captures stay memory-only as before. The in-memory capture cache
+  tier was removed — the store is the single capture home.
+- **Activity rows carry task/route/peer** (upstream #1292's hint plumbing):
+  new `internal/hint` package; the metrics middleware tags each row with the
+  inference task derived from the endpoint (chat, embedding, rerank,
+  speech, video, ...) and the dispatch layer records local-vs-peer and the
+  serving peer ID.
+
+### Fixed
+- **Windows CI fixed**: the auth-file concurrent-reload test retries
+  rename-over-open-file (Windows denies what POSIX allows), and the
+  Windows config test resets the derived peer-model index before
+  comparing.
+- **Flaky streamed tool-call test fixed** (Windows CI): streamed calls
+  are now emitted in `CallIndex` order instead of Go map order, making
+  extraction deterministic.
+
+- **UI selftests in CI** (Playwright): a new `ui-selftest.yml` workflow
+  builds the binary, starts it with a test config, and runs the embedded
+  `__selftest.html` browser suite plus a blank-page check (the SPA entry
+  must mount with no console errors and no failed subresource requests)
+  via `scripts/ci/ui-selftest.py`. Locally: `make ui-selftest`.
+- **Blank web UI fixed** (bad ES-module import): `js/signinGate.js` imported
+  `../uiAuth.js`, resolving to `/ui/uiAuth.js` (404) instead of
+  `./uiAuth.js`; one failed import unloads the whole module graph, so
+  `main.js` never ran and the page rendered empty. A new Go test
+  (`TestServer_UIModuleImportsResolve`) walks every embedded module and
+  fails CI on any relative import that does not resolve, so this class of
+  breakage cannot ship again.
 ### Fixed
 
+- **swaputil rewrite fixes** (upstream #1443, #1438, #1409): multipart model
+  rewrites keep the file part's original headers (a client `Content-Type`
+  like `image/png` is no longer replaced with `application/octet-stream`);
+  urlencoded model rewrites clear the parsed form fields so later handlers
+  read the model from the rewritten body; `extractContext` removes multipart
+  temp files on every path, including failed parses.
+- **Filter middleware skips body-less requests** (upstream #1354): JSON and
+  multipart filters only engage on POSTs that are not websocket upgrades, so
+  `GET`-style upstream routes pass through untouched (#1352).
+- **1xx interim responses forwarded, not recorded** (upstream #1319): with
+  `Expect: 100-continue` requests the recorders no longer mistake the 100
+  Continue for the final status, so upstream 4xx/5xx reach clients with the
+  right code and the access log records the real one (#1316).
+- **Preload success judged by process state** (upstream #1389): a model whose
+  upstream answers `/` with 404 (llama-server without web UI, kokoro-fastapi)
+  now counts as preloaded once its process is ready, instead of logging a
+  failure.
+- **Matrix eviction prefers idle models** (upstream #1419): matrix and FIFO
+  eviction planning receives per-model in-flight request counts; among
+  feasible sets the solver keeps one that retains every model serving a
+  request before minimizing eviction cost, so FIFO retries queued requests
+  as models become idle.
+- **Prompt-rate wall-clock fallback** (upstream PR #1231): embedding and
+  rerank requests (zero output tokens, no backend rates) report a prefill
+  speed from the wall-clock duration instead of "unknown" in Activity.
+- **deflate metrics decoding accepts zlib wrappers** (upstream PR #1463):
+  HTTP `deflate` responses that use a zlib container (and raw streams whose
+  first bytes merely look like one) are decoded correctly, fixing metrics
+  collection against servers that follow RFC 9110 §8.4.1.2 loosely.
+- **Valid listen URL in the startup log** (upstream #1444): the default
+  `:8080` listen prints as `http://localhost:8080` instead of the invalid
+  `http://:8080`.
+- **Config validation hardening** (upstream #1358, #1425, #1447, #1454,
+  #1457, #1462; upstream PRs #1459, #1461): the loader now rejects a model
+  alias equal to its own ID, an alias that shadows another model's ID, a
+  group member that is an alias or not a defined model, a negative
+  `timeouts.connect`/`timeouts.tlsHandshake` (model or peer), a non-string
+  model ID (unquoted numeric/boolean keys like `007:`), and an unknown name
+  in `hooks.on_startup.preload`. `routing.scheduler.settings.fifo.priority`
+  now resolves alias keys to model IDs (the scheduler looks IDs up) and
+  rejects a model listed twice by ID and alias.
+- **Config secret redaction** (upstream #1445, #1446; upstream PR #1465):
+  `RedactedYAML`/`-print-*` output now scrubs passwords in URL userinfo
+  (`http://user:pass@host`), GitHub fine-grained tokens (`github_pat_…`),
+  Google API keys (`AIza…`), and AWS temporary key IDs (`ASIA…`); token
+  scrubbing merges overlapping matches so a credential containing another
+  token format (an `sk-` run inside a Google key) is redacted whole.
 - Playground → Images: opening the SDAPI **Settings** panel no longer throws
   `ReferenceError: escapeHtml is not defined` and render nothing. The panel's
   negative-prompt textarea escaped through `escapeHtml()` without importing it

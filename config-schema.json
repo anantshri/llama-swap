@@ -270,6 +270,11 @@
                     "type": "string",
                     "minLength": 1,
                     "description": "SQLite database file path for persistent activity logs."
+                },
+                "persistCaptures": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Keep request/response captures in a second SQLite file next to path (<path>_captures). When false, captures are kept in memory only; their total size is bounded by captureBuffer either way."
                 }
             },
             "required": [
@@ -317,6 +322,57 @@
                     "pattern": "^[-+]?(\\d+(\\.\\d+)?(ns|us|ms|s|m|h))+$",
                     "default": "15s",
                     "description": "Delay between polling for new performance statistics. Minimum duration is 1s. Lower values use more RAM as stats are kept in memory."
+                },
+                "disableIdlePause": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Keep monitors running while no model is loaded. By default they pause so idle GPUs can power down."
+                },
+                "monitors": {
+                    "type": "array",
+                    "default": [],
+                    "description": "Monitors to run; empty auto-detects by platform. Later entries win when two monitors report the same metric for the same device.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "use": {
+                                "type": "string",
+                                "enum": [
+                                    "sysmon",
+                                    "nvidia-smi",
+                                    "rocm-smi",
+                                    "lactd",
+                                    "mactop",
+                                    "ioreg",
+                                    "d3dkmt",
+                                    "sysfs",
+                                    "xpu-smi",
+                                    "testdata-smi"
+                                ],
+                                "description": "The monitor to use."
+                            },
+                            "every": {
+                                "type": "string",
+                                "description": "Overrides performance.every for this monitor."
+                            },
+                            "disableIdlePause": {
+                                "type": "boolean",
+                                "description": "Overrides performance.disableIdlePause for this monitor."
+                            },
+                            "path": {
+                                "type": "string",
+                                "description": "Path to the tool binary (nvidia-smi, rocm-smi)."
+                            },
+                            "socket": {
+                                "type": "string",
+                                "description": "LACT daemon socket path."
+                            }
+                        },
+                        "additionalProperties": false,
+                        "required": [
+                            "use"
+                        ]
+                    }
                 }
             },
             "additionalProperties": false,
@@ -647,6 +703,33 @@
                         "default": false,
                         "description": "Open a new upstream connection for every request instead of reusing idle ones. Works around upstreams that close a connection they advertised as keep-alive, such as llama-server after a streamed response (#1205). When true, timeouts.idleConn has no effect."
                     },
+                    "busyCheck": {
+                        "type": "object",
+                        "properties": {
+                            "endpoint": {
+                                "type": "string",
+                                "default": "",
+                                "description": "Path on the upstream, polled with GET, that returns a JSON object. Must start with /."
+                            },
+                            "fields": {
+                                "type": "array",
+                                "items": {
+                                    "type": "string"
+                                },
+                                "default": [],
+                                "description": "Top-level keys of the JSON object. The model is busy while any holds a non-empty array or object, a non-zero number, a non-empty string or true. A busy model is not evicted by a swap and is not unloaded by its TTL."
+                            },
+                            "hold": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "default": 0,
+                                "description": "Seconds the model keeps counting as busy after the check stops reporting work, so clients can fetch the result of a finished job before a swap or TTL unload stops the upstream."
+                            }
+                        },
+                        "additionalProperties": false,
+                        "default": {},
+                        "description": "Keep a model loaded while the upstream reports unfinished work that no open HTTP request represents, such as a queued job of an asynchronous API."
+                    },
                     "compat": {
                         "type": "object",
                         "properties": {
@@ -803,9 +886,52 @@
                         ],
                         "additionalProperties": false,
                         "description": "Defines what the model accepts for input, output and other metadata. Used in v1/models to inform clients what the model can do. Fields left unset are filled in automatically from the upstream server unless disableAuto is true."
+                    },
+                    "disabled": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Temporarily disable the model. A disabled model cannot be loaded or requested (requests return 403), is excluded from /v1/models, preload and restore, and does not appear in the running list."
+                    },
+                    "evict_cost": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9223372036854775807,
+                        "default": 0,
+                        "description": "Manual cost of evicting this model in the capacity router. Higher costs favor retention. Minimize summed cost, then eviction count, then sorted model IDs; a bounded search may return a feasible nonoptimal plan."
+                    },
+                    "capacities": {
+                        "type": "object",
+                        "description": "Resource requirements for the capacity router, in each pool's units. Keys must name declared pools. Omitted pools consume zero; an omitted or empty dictionary declares no usage.",
+                        "default": {},
+                        "propertyNames": {
+                            "pattern": "\\S"
+                        },
+                        "additionalProperties": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9223372036854775807
+                        },
+                        "examples": [
+                            {
+                                "gpu0": 12,
+                                "ram": 128
+                            }
+                        ]
                     }
                 }
             }
+        },
+        "maxRequestBodyMB": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 250,
+            "description": "Maximum size in megabytes of a request body sent to a model endpoint (chat, completions, embeddings, audio, images, etc.). Larger requests receive an HTTP 413 Request Entity Too Large response."
+        },
+        "toolStatsMaxRows": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 10000,
+            "description": "Maximum number of tool call observation rows kept for the Tools statistics (issue #30). Retention is independent of metricsMaxInMemory."
         },
         "groups": {
             "$ref": "#/definitions/groupsConfig"
@@ -835,10 +961,31 @@
                     },
                     "additionalProperties": false,
                     "description": "Actions to perform on startup."
+                },
+                "on_unload": {
+                    "type": "object",
+                    "properties": {
+                        "restore": {
+                            "type": "array",
+                            "items": {
+                                "type": "string"
+                            },
+                            "default": [],
+                            "description": "Models to load again after another model stops (unload, ttl, eviction, crash). Each is loaded only when that evicts nothing, so a model someone requested is never displaced. Listed in order; unknown names are an error."
+                        },
+                        "delay": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "default": 30,
+                            "description": "Seconds without another model stopping before the restore runs. 0 means the default, 30."
+                        }
+                    },
+                    "additionalProperties": false,
+                    "description": "Actions to perform after a model stops."
                 }
             },
             "additionalProperties": false,
-            "description": "A dictionary of event triggers and actions. Only supported hook is on_startup."
+            "description": "A dictionary of event triggers and actions: on_startup and on_unload."
         },
         "logToStdout": {
             "type": "string",
@@ -1166,16 +1313,17 @@
                 },
                 "router": {
                     "type": "object",
-                    "description": "Router configuration. Selects between the group and matrix swapping strategies.",
+                    "description": "Router configuration. Selects between the group, matrix and capacity swapping strategies.",
                     "properties": {
                         "use": {
                             "type": "string",
                             "enum": [
                                 "group",
-                                "matrix"
+                                "matrix",
+                                "capacity"
                             ],
                             "default": "group",
-                            "description": "Router to use. 'group' uses static groups, 'matrix' uses the solver-based swap matrix."
+                            "description": "Router to use. 'group' uses static groups, 'matrix' uses the solver-based swap matrix, 'capacity' routes by resource pools in settings.capacity."
                         },
                         "settings": {
                             "type": "object",
@@ -1185,12 +1333,60 @@
                                 },
                                 "matrix": {
                                     "$ref": "#/definitions/matrixConfig"
+                                },
+                                "capacity": {
+                                    "type": "object",
+                                    "description": "Independent resource limits in operator-chosen integer units. Model capacities use the same units as their referenced pools. No automatic measurement.",
+                                    "required": [
+                                        "pools"
+                                    ],
+                                    "properties": {
+                                        "pools": {
+                                            "type": "object",
+                                            "minProperties": 1,
+                                            "propertyNames": {
+                                                "pattern": "\\S"
+                                            },
+                                            "additionalProperties": {
+                                                "type": "integer",
+                                                "minimum": 1,
+                                                "maximum": 9223372036854775807
+                                            }
+                                        }
+                                    },
+                                    "additionalProperties": false
                                 }
                             },
                             "additionalProperties": false
                         }
                     },
-                    "additionalProperties": false
+                    "additionalProperties": false,
+                    "allOf": [
+                        {
+                            "if": {
+                                "required": [
+                                    "use"
+                                ],
+                                "properties": {
+                                    "use": {
+                                        "const": "capacity"
+                                    }
+                                }
+                            },
+                            "then": {
+                                "required": [
+                                    "settings"
+                                ],
+                                "properties": {
+                                    "settings": {
+                                        "required": [
+                                            "capacity"
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    ]
                 }
             },
             "additionalProperties": false
@@ -1232,6 +1428,67 @@
         }
     },
     "allOf": [
+        {
+            "if": {
+                "required": [
+                    "auth"
+                ],
+                "properties": {
+                    "auth": {
+                        "type": "array"
+                    }
+                }
+            },
+            "then": {
+                "properties": {
+                    "apiKeys": {
+                        "maxItems": 0
+                    }
+                }
+            }
+        },
+        {
+            "if": {
+                "required": [
+                    "routing"
+                ],
+                "properties": {
+                    "routing": {
+                        "required": [
+                            "router"
+                        ],
+                        "properties": {
+                            "router": {
+                                "required": [
+                                    "use"
+                                ],
+                                "properties": {
+                                    "use": {
+                                        "const": "capacity"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "then": {
+                "not": {
+                    "anyOf": [
+                        {
+                            "required": [
+                                "groups"
+                            ]
+                        },
+                        {
+                            "required": [
+                                "matrix"
+                            ]
+                        }
+                    ]
+                }
+            }
+        },
         {
             "if": {
                 "required": [

@@ -40,6 +40,7 @@ type FIFO struct {
 	effects Effects
 
 	limits   map[string]int
+	costs    map[string]int64
 	active   map[string]*activeSwap
 	reserved map[string]int
 	inFlight map[string]int
@@ -51,7 +52,9 @@ type FIFO struct {
 // when set to a value greater than zero.
 func NewFIFO(name string, logger *logmon.Monitor, planner Swapper, cfg config.FifoConfig, models map[string]config.ModelConfig, eff Effects) *FIFO {
 	limits := make(map[string]int, len(models))
+	costs := make(map[string]int64, len(models))
 	for id, mc := range models {
+		costs[id] = mc.EvictCost
 		limit := defaultConcurrencyLimit
 		if mc.ConcurrencyLimit > 0 {
 			limit = mc.ConcurrencyLimit
@@ -66,6 +69,7 @@ func NewFIFO(name string, logger *logmon.Monitor, planner Swapper, cfg config.Fi
 		cfg:      cfg,
 		effects:  eff,
 		limits:   limits,
+		costs:    costs,
 		active:   make(map[string]*activeSwap),
 		reserved: make(map[string]int),
 		inFlight: make(map[string]int),
@@ -100,6 +104,12 @@ func (s *FIFO) OnRequest(req HandlerReq) {
 		return
 	}
 
+	if req.NoEvict && !s.loadsWithoutEviction(req.Model) {
+		s.logger.Debugf("%s: no-evict request for model %s rejected (would evict, collide or queue)", s.name, req.Model)
+		s.rejectAdmission(req, swaputil.ErrWouldEvict)
+		return
+	}
+
 	if !s.admit(req) {
 		return
 	}
@@ -112,7 +122,7 @@ func (s *FIFO) OnRequest(req HandlerReq) {
 	}
 
 	running := s.runningSet(req.Model)
-	evict := s.planner.EvictionFor(req.Model, running)
+	evict := s.planner.EvictionFor(req.Model, running, s.inFlight)
 
 	// (3) Fast path: ready, nothing to evict, and nobody is evicting us.
 	if state == process.StateReady && len(evict) == 0 && !collidesWith(req.Model, evict, s.active) {
@@ -129,7 +139,7 @@ func (s *FIFO) OnRequest(req HandlerReq) {
 	}
 
 	// (5) Would evict a busy process — queue until it drains.
-	if conflictsWithInFlight(evict, s.inFlight) {
+	if s.evictsBusy(evict) {
 		s.logger.Debugf("%s: queuing request for model %s (would evict in-flight process)", s.name, req.Model)
 		s.enqueue(req)
 		return
@@ -214,6 +224,39 @@ func (s *FIFO) OnServeDone(ev ServeDoneEvent) {
 		delete(s.inFlight, ev.ModelID)
 		s.drainQueue()
 	}
+}
+
+// OnBusyTick retries the queue so that requests deferred because they would
+// have evicted a busy model start once that model reports idle.
+func (s *FIFO) OnBusyTick() {
+	s.drainQueue()
+}
+
+// Evictions plans each target with the same inputs as OnRequest.
+func (s *FIFO) Evictions(targets []string) map[string]Eviction {
+	out := make(map[string]Eviction, len(targets))
+	for _, target := range targets {
+		state, ok := s.effects.ModelState(target)
+		if !ok {
+			continue
+		}
+		// A request for a target with a swap in flight joins that swap
+		// (OnRequest step 2), so it stops nothing beyond what is committed.
+		if _, swapping := s.active[target]; swapping {
+			if state != process.StateReady {
+				state = process.StateStarting
+			}
+			out[target] = Eviction{State: state}
+			continue
+		}
+		evict := s.planner.EvictionFor(target, s.runningSet(target), s.inFlight)
+		var cost int64
+		for _, id := range evict {
+			cost += s.costs[id]
+		}
+		out[target] = Eviction{Models: evict, Cost: cost, State: state}
+	}
+	return out
 }
 
 // OnUnload reconciles router-owned state with the impending Stop, performs the
@@ -374,7 +417,7 @@ func (s *FIFO) startSwap(initial HandlerReq, evict, running []string) {
 		evict:   evict,
 		waiters: []HandlerReq{initial},
 	}
-	s.planner.OnSwapStart(initial.Model, running)
+	s.planner.OnSwapStart(initial.Model, running, s.inFlight)
 	s.effects.StartSwap(initial.Model, evict)
 }
 
@@ -419,7 +462,7 @@ func (s *FIFO) drainQueue() {
 			continue
 		}
 		running := s.runningSet(req.Model)
-		evict := s.planner.EvictionFor(req.Model, running)
+		evict := s.planner.EvictionFor(req.Model, running, s.inFlight)
 		if state == process.StateReady && len(evict) == 0 && !collidesWith(req.Model, evict, s.active) {
 			s.logger.Debugf("%s: queued request for model %s now served fast-path", s.name, req.Model)
 			s.grantHandler(req, req.Model)
@@ -429,7 +472,7 @@ func (s *FIFO) drainQueue() {
 			remaining = append(remaining, req)
 			continue
 		}
-		if conflictsWithInFlight(evict, s.inFlight) {
+		if s.evictsBusy(evict) {
 			remaining = append(remaining, req)
 			continue
 		}
@@ -482,6 +525,21 @@ func activeTargets(active map[string]*activeSwap, exclude string) []string {
 	return out
 }
 
+// loadsWithoutEviction reports whether a request for model can be served
+// without stopping another model and without waiting behind other work: it is
+// joining a swap already starting it, or nothing is queued, the planner evicts
+// nothing and no in-flight swap would stop it.
+func (s *FIFO) loadsWithoutEviction(model string) bool {
+	if _, joining := s.active[model]; joining {
+		return true
+	}
+	if len(s.queued) > 0 {
+		return false
+	}
+	evict := s.planner.EvictionFor(model, s.runningSet(model), s.inFlight)
+	return len(evict) == 0 && !collidesWith(model, evict, s.active)
+}
+
 // collidesWith reports whether a new swap with this target and evict set can
 // safely run alongside the currently active swaps. Same-target callers should
 // JOIN (handled before this) — they do not collide with themselves.
@@ -513,12 +571,14 @@ func slicesOverlap(xs, ys []string) bool {
 	return false
 }
 
-// conflictsWithInFlight reports whether any model in evict is still handling
-// requests. Stopping a busy process would cancel its callers' connections, so
-// the scheduler defers the swap until those callers finish.
-func conflictsWithInFlight(evict []string, inFlight map[string]int) bool {
+// evictsBusy reports whether any model in evict is still working. That is the
+// case while it handles requests, or while its process reports unfinished work
+// that no open request represents (see Effects.Busy). Stopping a busy process
+// would cancel its callers' connections or abandon its jobs, so the scheduler
+// defers the swap until the work finishes.
+func (s *FIFO) evictsBusy(evict []string) bool {
 	for _, m := range evict {
-		if inFlight[m] > 0 {
+		if s.inFlight[m] > 0 || s.effects.Busy(m) {
 			return true
 		}
 	}

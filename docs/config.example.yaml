@@ -55,8 +55,12 @@ logToStdout: "proxy"
 # - optional, default: in-memory sqlite database capped by metricsMaxInMemory
 # - path is a sqlite database file path
 # - file-backed sqlite keeps activity logs across restarts
+# - persistCaptures: also keep request/response captures in a second sqlite
+#   file (<path>_captures) so they survive restarts; captures stay bounded
+#   by captureBuffer either way. Pinned captures are never pruned.
 # store:
 #   path: /path/to/file.sqlite
+#   persistCaptures: true
 
 # metricsMaxInMemory: maximum number of metrics to keep in memory
 # - optional, default: 1000
@@ -83,6 +87,18 @@ captureBuffer: 15
 ui:
   activity:
     session_id: ["X-Session-ID", "X-Litellm-Session-Id"]
+  # ui.session: browser sign-in session for the web UI (upstream #1506).
+  # - optional; without a secret each start generates a fresh one, which
+  #   signs every browser out on restart
+  # - ttl: idle time before the browser must sign in again (0 disables);
+  # - maxLifetime: hard cap on a session's age regardless of activity (0
+  #   disables); both must be 0 or at least 5m
+  # - secret: at least 32 characters; generate one with
+  #   head -c 32 /dev/urandom | base64
+  # session:
+  #   ttl: 168h
+  #   maxLifetime: 720h
+  #   secret: "${env.LLAMA_SWAP_UI_SECRET}"
 
 # performance: configuration for system monitoring statistics
 # - timing values are duration strings like 1s, 1h30m, 90m, 2h10s, etc.
@@ -95,6 +111,22 @@ performance:
   # - default: 5s
   # - minimum duration 5s
   every: 15s
+
+  # disableIdlePause: keep monitors running while no model is loaded
+  # - optional, default: false (idle GPUs can power down)
+
+  # monitors: the list of monitors to run; empty means auto-detect based on
+  # the platform. When two monitors report the same metric for the same
+  # device the later one in the list wins. Available `use` values:
+  # sysmon, nvidia-smi, rocm-smi, lactd, mactop, ioreg, d3dkmt, sysfs,
+  # xpu-smi, testdata-smi (simulated, for testing).
+  # Each monitor accepts `every` and `disableIdlePause` overrides, plus its
+  # own settings (e.g. nvidia-smi's `path`).
+  # monitors:
+  #   - use: nvidia-smi
+  #     every: 2s
+  #   - use: sysfs
+  #   - use: sysmon
 
 # startPort: sets the starting port number for the automatic ${PORT} macro.
 # - optional, default: 5800
@@ -137,6 +169,20 @@ unloadTimeout: 10
 #   response immediately, rather than being queued
 # - see issue #1086
 globalConcurrencyLimit: 0
+
+# maxRequestBodyMB: maximum size, in megabytes, of a request body sent to a
+# model endpoint (chat, completions, embeddings, audio, images, etc.)
+# - optional, default: 250
+# - must be 1 or more
+# - larger requests receive an HTTP 413 Request Entity Too Large response
+# - raise it for large audio uploads or many base64 images in one request
+maxRequestBodyMB: 250
+
+# toolStatsMaxRows: how many tool call observation rows (Tools stats) the
+# store keeps; pruned at insert time, independent of metricsMaxInMemory
+# - optional, default: 10000
+# - must be 1 or more
+toolStatsMaxRows: 10000
 
 # macros: a dictionary of string substitutions
 # - optional, default: empty dictionary
@@ -199,6 +245,32 @@ apiKeys:
 
   # use environment variable macros to keep secrets out of the config
   - "${env.API_KEY_1}"
+
+# auth: an ordered chain of auth hooks; the first hook to allow a request
+# lets it through. Cannot be combined with apiKeys. Hooks: authFile, apiKeys,
+# anonymous, allow (allow must be the last hook).
+# auth:
+#   - use: authFile
+#     settings:
+#       path: /etc/llama-swap/auth.yaml
+#   - use: apiKeys
+#     settings:
+#       keys: ["${env.API_KEY_1}"]
+
+# grants: add grants to requests the auth chain allowed, by what is true of
+# them. Every hook runs; each match adds its grants. Hooks: sourceIP,
+# keyName, header, tailcatNode, rules.
+# grants:
+#   - use: sourceIP
+#     settings:
+#       cidrs: ["192.168.1.0/24"]
+#     grants: [operator]
+#   - use: rules
+#     settings:
+#       rules:
+#         - when: "sourceIP(10.0.0.0/8) & keyName(ci-*)"
+#           grants:
+#             - allowHeaderFlag: no-capture
   - "${env.API_KEY_2}"
 
 # security: settings that control who may talk to llama-swap
@@ -458,6 +530,30 @@ models:
     # - useful for slow cmdStop commands such as docker stop
     unloadTimeout: 10
 
+    # busyCheck: keep the model loaded while the upstream reports unfinished work
+    # that no open HTTP request represents, e.g. a queued job of an asynchronous
+    # API such as ComfyUI
+    # - optional, default: empty (disabled)
+    # - the upstream path is polled with GET once per second and right after
+    #   every proxied request
+    # - while busy, a swap will not evict the model (the request that needs its
+    #   VRAM waits in the queue) and its ttl will not unload it
+    # - Unload from the API or UI still stops it
+    busyCheck:
+      # endpoint: path that returns a JSON object, must start with /
+      # - required to enable the check
+      endpoint: /queue
+      # fields: top-level keys of that object. The model is busy while any one
+      # holds a non-empty array or object, a non-zero number, a non-empty
+      # string or true
+      # - required when endpoint is set
+      fields: [queue_running, queue_pending]
+      # hold: seconds the model still counts as busy after the check reports
+      # idle, so a client can fetch the result of a finished job before a
+      # swap or ttl unload stops the upstream
+      # - optional, default: 0
+      hold: 30
+
     # compat: compatibility settings for upstream applications
     # - optional, default: empty
     compat:
@@ -702,6 +798,18 @@ models:
     unlisted: true
     cmd: some-upstream-server
 
+  # Disabled model example:
+  "disabled-model":
+    # disabled: boolean, true or false
+    # - optional, default: false
+    # - disabled models cannot be loaded or requested (requests return 403)
+    # - they remain in the configuration but act as if they don't exist
+    # - useful for temporarily disabling models without removing config
+    # - excluded from /v1/models, preload and restore; /api/models shows
+    #   them with disabled: true and a greyed-out entry in the UI
+    disabled: true
+    cmd: some-upstream-server
+
   # Docker example:
   # container runtimes like Docker and Podman can be used reliably with
   # a combination of cmd, cmdStop, and ${MODEL_ID}
@@ -770,7 +878,7 @@ models:
 
 # hooks: a dictionary of event triggers and actions
 # - optional, default: empty dictionary
-# - the only supported hook is on_startup
+# - the supported hooks are on_startup and on_unload
 hooks:
   # on_startup: a dictionary of actions to perform on startup
   # - optional, default: empty dictionary
@@ -788,6 +896,22 @@ hooks:
     #   otherwise models will be loaded and swapped out
     preload:
       - "llama"
+
+  # on_unload: actions to perform after a model stops
+  # - optional, default: empty dictionary
+  on_unload:
+    # restore: models to load again after another model stops (unload, ttl,
+    # eviction, crash), e.g. a default model that something swapped out
+    # - optional, default: empty list
+    # - each model is loaded only if that evicts nothing, so a model someone
+    #   requested is never displaced; it is retried after the next stop
+    # - a model that fails to start is not retried until another model stops
+    restore:
+      - "llama"
+
+    # delay: seconds without another model stopping before restoring
+    # - optional, default: 30
+    delay: 30
 
 # routing:
 # Controls how llama-swap decides which models can run at the same time and

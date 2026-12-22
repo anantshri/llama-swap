@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -83,6 +84,11 @@ const cmdWaitDelay = 10 * time.Second
 // bounds the rare case where a process is still alive when its context is cut.
 const parentCancelGraceTimeout = time.Second
 
+// defaultAbortGraceTimeout is the minimum graceful timeout used when doStart
+// tears down a child on its own (e.g. health check timeout) and no larger
+// unloadTimeout is configured.
+const defaultAbortGraceTimeout = 5 * time.Second
+
 // startReq asks the run loop to bring the process up. Run and EnsureReady share
 // this one request type — and therefore one code path — so there is only ever a
 // single way to start a process. block selects the caller's semantics: Run parks
@@ -140,6 +146,21 @@ type ProcessCommand struct {
 	// It is initialized when the process becomes Ready and updated after ServeHTTP completes.
 	lastUse  atomic.Int64
 	inflight atomic.Int64 // current in-flight ServeHTTP calls
+
+	// busy is the last result of the busyCheck probe, see busy.go. busyKick
+	// wakes the poller early.
+	busyUntil atomic.Int64 // unix nanos until which Busy() stays true, MaxInt64 while busy
+	busyKick  chan struct{}
+	// busyGen numbers the polling runs, one per start, so a poller left over
+	// from an earlier start cannot touch the state of a newer one. kickSeq
+	// counts finished requests and probedSeq the last one a probe has covered,
+	// busyPolling says a poller is active. busyMu guards their updates.
+	busyGen     atomic.Uint64
+	kickSeq     atomic.Uint64
+	probedSeq   atomic.Uint64
+	busyPolling bool // guarded by busyMu
+	busyActive  bool // last busy check result, guarded by busyMu
+	busyMu      sync.Mutex
 }
 
 var _ Process = (*ProcessCommand)(nil)
@@ -162,8 +183,13 @@ func New(
 		stopCh:      make(chan stopReq),
 		waitReadyCh: make(chan waitReadyReq),
 		waitDelay:   cmdWaitDelay,
+		busyKick:    make(chan struct{}, 1),
 	}
-	p.status.Store(&Status{State: StateStopped})
+	initial := StateStopped
+	if conf.Disabled {
+		initial = StateDisabled
+	}
+	p.status.Store(&Status{State: initial})
 
 	go p.run() // #nosec G118 -- lifecycle goroutine intentionally outlives the per-request context
 	return p, nil
@@ -326,9 +352,11 @@ func (p *ProcessCommand) run() {
 			setState(StateStarting)
 
 			startCtx, cancelStart := context.WithCancel(context.Background())
+			var abortGrace atomic.Int64
+			abortGrace.Store(-1)
 			resultCh := make(chan startResult, 1)
 			go func() {
-				resultCh <- p.doStart(startCtx, req.timeout)
+				resultCh <- p.doStart(startCtx, req.timeout, &abortGrace)
 			}()
 
 			// pendingStop holds a Stop request that arrived mid-start, so we
@@ -362,6 +390,14 @@ func (p *ProcessCommand) run() {
 						req.respond <- nil
 					}
 
+					// Poll the busy check, if configured. Self-terminates when
+					// state leaves StateReady.
+					if p.config.BusyCheck.Enabled() {
+						if fn := p.handler.Load(); fn != nil {
+							p.startBusyPolling(*fn)
+						}
+					}
+
 					// Start TTL goroutine if configured — self-terminates
 					// when state leaves StateReady.
 					if p.config.UnloadAfter > 0 {
@@ -373,7 +409,7 @@ func (p *ProcessCommand) run() {
 								if p.State() != StateReady {
 									return
 								}
-								if p.inflight.Load() != 0 {
+								if p.inflight.Load() != 0 || p.Busy() {
 									continue
 								}
 								if time.Since(time.Unix(0, p.lastUse.Load())) > ttlDuration {
@@ -385,7 +421,10 @@ func (p *ProcessCommand) run() {
 						}()
 					}
 				} else {
-					setState(StateStopped)
+					// A disabled model returns to its permanent disabled state
+					// instead of the stopped one, so /api/models keeps
+					// reporting "disabled" after a refused start.
+					setState(p.idleState())
 					notifyWaiters(res.err)
 					req.respond <- res.err
 				}
@@ -397,12 +436,13 @@ func (p *ProcessCommand) run() {
 			// must kill ourselves. The Run caller gets ErrAbort; the Stop
 			// caller is parked in pendingStop and answered below.
 			case stop := <-p.stopCh:
+				abortGrace.Store(int64(stop.timeout))
 				cancelStart()
 				res := <-resultCh
 				if res.cmd != nil {
 					p.killProcess(res.cmd, res.cancel, res.cmdDone, stop.timeout)
 				}
-				setState(StateStopped)
+				setState(p.idleState())
 				notifyWaiters(ErrStartAborted)
 				req.respond <- ErrStartAborted
 				pendingStop = &stop
@@ -412,6 +452,7 @@ func (p *ProcessCommand) run() {
 			// done and never sends on stopCh, so we must handle shutdown
 			// here to avoid leaving doStart running indefinitely.
 			case <-p.parentCtx.Done():
+				abortGrace.Store(int64(parentCancelGraceTimeout))
 				cancelStart()
 				// Mark shutdown before tearing the process down: killProcess
 				// may block (e.g. taskkill on Windows is slow to spawn), and
@@ -446,7 +487,7 @@ func (p *ProcessCommand) run() {
 			}
 			// Stop is a no-op (and not an error) when already Stopped — this
 			// is what makes it idempotent for callers that don't track state.
-			setState(StateStopped)
+			setState(p.idleState())
 			if toreDown {
 				// A process we just killed is not going to become ready, so
 				// release anyone parked on that question rather than leaving
@@ -462,7 +503,32 @@ func (p *ProcessCommand) run() {
 	}
 }
 
-func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout time.Duration) startResult {
+func (p *ProcessCommand) resolveAbortGrace(abortGrace *atomic.Int64) time.Duration {
+	if abortGrace != nil {
+		if grace := time.Duration(abortGrace.Load()); grace >= 0 {
+			return grace
+		}
+	}
+	if t := time.Duration(p.config.UnloadTimeout) * time.Second; t > defaultAbortGraceTimeout {
+		return t
+	}
+	return defaultAbortGraceTimeout
+}
+
+// idleState is the settled state a process returns to when it is not
+// starting, ready, or stopping: disabled models stay disabled (PR #738),
+// everything else reports stopped.
+func (p *ProcessCommand) idleState() ProcessState {
+	if p.config.Disabled {
+		return StateDisabled
+	}
+	return StateStopped
+}
+
+func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout time.Duration, abortGrace *atomic.Int64) startResult {
+	if p.config.Disabled {
+		return startResult{err: fmt.Errorf("model %s is disabled", p.id)}
+	}
 	if p.config.Proxy == "" {
 		return startResult{err: fmt.Errorf("upstream proxy missing")}
 	}
@@ -483,21 +549,46 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 		return startResult{err: fmt.Errorf("invalid proxy URL %q: %w", p.config.Proxy, err)}
 	}
 
-	reverseProxy := httputil.NewSingleHostReverseProxy(proxyURL)
-	reverseProxy.Transport = &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   time.Duration(p.config.Timeouts.Connect) * time.Second,
-			KeepAlive: time.Duration(p.config.Timeouts.KeepAlive) * time.Second,
-		}).DialContext,
-		TLSHandshakeTimeout:   time.Duration(p.config.Timeouts.TLSHandshake) * time.Second,
-		ResponseHeaderTimeout: time.Duration(p.config.Timeouts.ResponseHeader) * time.Second,
-		ExpectContinueTimeout: time.Duration(p.config.Timeouts.ExpectContinue) * time.Second,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
-		MaxIdleConnsPerHost:   10,
-		IdleConnTimeout:       time.Duration(p.config.Timeouts.IdleConn) * time.Second,
-		DisableKeepAlives:     p.config.DisableKeepAlives,
+	reverseProxy := &httputil.ReverseProxy{
+		// Rewrite (not Director) so header changes cannot be undone by the
+		// proxy's outbound processing, and so DisablePassthroughAuth stripping
+		// happens right before the request goes out.
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(proxyURL)
+			// Rewrite mode strips the inbound X-Forwarded-* and Forwarded
+			// headers before this func runs; the Director era forwarded them
+			// untouched and appended the client IP to X-Forwarded-For, so
+			// copy them back from pr.In explicitly.
+			if clientIP, _, err := net.SplitHostPort(pr.In.RemoteAddr); err == nil {
+				if prior := pr.In.Header.Get("X-Forwarded-For"); prior != "" {
+					clientIP = prior + ", " + clientIP
+				}
+				pr.Out.Header.Set("X-Forwarded-For", clientIP)
+			}
+			for _, h := range []string{"X-Forwarded-Host", "X-Forwarded-Proto", "Forwarded"} {
+				if v := pr.In.Header.Get(h); v != "" {
+					pr.Out.Header.Set(h, v)
+				}
+			}
+			if p.config.DisablePassthroughAuth {
+				swaputil.StripAuthHeaders(pr.Out.Header)
+			}
+		},
+		Transport: &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   time.Duration(p.config.Timeouts.Connect) * time.Second,
+				KeepAlive: time.Duration(p.config.Timeouts.KeepAlive) * time.Second,
+			}).DialContext,
+			TLSHandshakeTimeout:   time.Duration(p.config.Timeouts.TLSHandshake) * time.Second,
+			ResponseHeaderTimeout: time.Duration(p.config.Timeouts.ResponseHeader) * time.Second,
+			ExpectContinueTimeout: time.Duration(p.config.Timeouts.ExpectContinue) * time.Second,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			MaxIdleConnsPerHost:   10,
+			IdleConnTimeout:       time.Duration(p.config.Timeouts.IdleConn) * time.Second,
+			DisableKeepAlives:     p.config.DisableKeepAlives,
+		},
 	}
 	reverseProxy.ErrorHandler = newProxyErrorHandler(p.id, p.proxyLogger)
 	reverseProxy.ModifyResponse = func(resp *http.Response) error {
@@ -578,7 +669,7 @@ func (p *ProcessCommand) doStart(startCtx context.Context, healthCheckTimeout ti
 	}()
 
 	abort := func(err error) startResult {
-		p.killProcess(cmd, cmdCancel, cmdDone, 5*time.Second)
+		p.killProcess(cmd, cmdCancel, cmdDone, p.resolveAbortGrace(abortGrace))
 		return startResult{err: err}
 	}
 	prematureExit := func() startResult {
@@ -1010,6 +1101,10 @@ func (p *ProcessCommand) Status() Status {
 }
 
 func (p *ProcessCommand) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if p.config.Disabled {
+		swaputil.SendResponse(w, r, http.StatusForbidden, "model is disabled")
+		return
+	}
 	fn := p.handler.Load()
 	if fn == nil {
 		swaputil.SendResponse(w, r, http.StatusServiceUnavailable, fmt.Sprintf("[%s] process is not ready", p.id))
@@ -1023,6 +1118,7 @@ func (p *ProcessCommand) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		p.lastUse.Store(time.Now().UnixNano())
 		p.inflight.Add(-1)
+		p.kickBusyCheck()
 	}()
 	(*fn)(w, r)
 }

@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"net/http"
 	"time"
 
@@ -57,4 +58,31 @@ type LocalRouter interface {
 	// modelID must be a real (non-alias) config key. Returns false when the
 	// model is not known to this router.
 	ProcessLogger(modelID string) (*logmon.Monitor, bool)
+
+	// Evictions reports, for each target, the models that would be stopped
+	// to start it, their total evict_cost, and the target's state, using the
+	// scheduler's live view including swaps it has committed to. Targets this
+	// router does not handle are omitted. It never starts or stops anything.
+	// ctx bounds the wait for the router's run loop.
+	Evictions(ctx context.Context, targets ...string) (map[string]Eviction, error)
+
+	// SetStartGate installs a check that runs before the router starts any
+	// process. While it returns an error for a model that model does not start,
+	// and the requests that needed it get that error.
+	SetStartGate(gate func(modelID string) error)
+}
+
+// PeerRouter is a Router that forwards to remote peers and reports the state
+// of model discovery from their catalogs.
+type PeerRouter interface {
+	Router
+
+	// CatalogStatus returns the discovery status of each peer with a
+	// catalog, sorted by peer ID.
+	CatalogStatus() []PeerCatalogStatus
+
+	// RefreshCatalog fetches a peer's catalog now and waits for the result.
+	// It reports false without fetching when the peer has no model
+	// discovery, and returns ErrPeerNotFound for an unknown peer.
+	RefreshCatalog(ctx context.Context, peerID string) (bool, error)
 }

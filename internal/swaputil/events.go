@@ -10,6 +10,8 @@ const InFlightRequestsEventID = 0x07
 const ProfileChangedEventID = 0x08
 const ModelCapabilitiesChangedEventID = 0x09
 const ProcessLoadingEventID = 0x0A
+const InferencePausedEventID = 0x0B
+const PeerCatalogChangedEventID = 0x0D
 
 // ProcessStateChangeEvent is emitted whenever a process transitions between
 // lifecycle states. States are carried as strings so this package stays a leaf
@@ -105,4 +107,25 @@ type ModelCapabilitiesChangedEvent struct {
 
 func (e ModelCapabilitiesChangedEvent) Type() uint32 {
 	return ModelCapabilitiesChangedEventID
+}
+
+// PeerCatalogChangedEvent is emitted when catalog discovery changes the
+// models a peer provides, so model listings are pushed again.
+type PeerCatalogChangedEvent struct {
+	PeerID string
+}
+
+func (e PeerCatalogChangedEvent) Type() uint32 {
+	return PeerCatalogChangedEventID
+}
+
+// InferencePausedEvent reports a pause/resume change: all inference, or one
+// model (ModelID is the real model ID, empty for the global pause).
+type InferencePausedEvent struct {
+	Paused  bool
+	ModelID string
+}
+
+func (e InferencePausedEvent) Type() uint32 {
+	return InferencePausedEventID
 }

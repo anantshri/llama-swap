@@ -13,21 +13,24 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/mostlygeek/llama-swap/docs"
+	"github.com/mostlygeek/llama-swap/internal/auth"
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/docagent"
 	"github.com/mostlygeek/llama-swap/internal/event"
 	"github.com/mostlygeek/llama-swap/internal/hw"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
 	"github.com/mostlygeek/llama-swap/internal/perf"
+	"github.com/mostlygeek/llama-swap/internal/perf/monitor"
 	"github.com/mostlygeek/llama-swap/internal/process"
 	"github.com/mostlygeek/llama-swap/internal/server"
-	"github.com/mostlygeek/llama-swap/internal/store"
+	"github.com/mostlygeek/llama-swap/internal/store/sqlite"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
 	"github.com/mostlygeek/llama-swap/internal/tailcat"
 	"github.com/mostlygeek/llama-swap/internal/watcher"
@@ -67,11 +70,21 @@ var logTimeFormats = map[string]string{
 	"stampnano":   time.StampNano,
 }
 
-func configStorePath(cfg config.Config) string {
+// storePaths are the database files a store is opened with. An empty path
+// is an in-memory database. A reload reopens the store only when they change.
+type storePaths struct {
+	activity string
+	captures string
+}
+
+func configStorePaths(cfg config.Config) storePaths {
 	if cfg.Store == nil {
-		return ""
+		return storePaths{}
 	}
-	return strings.TrimSpace(cfg.Store.Path)
+	return storePaths{
+		activity: strings.TrimSpace(cfg.Store.Path),
+		captures: cfg.Store.CapturesPath(),
+	}
 }
 
 func configureTailcatListener(cfg *config.Config, keyPath string) error {
@@ -104,13 +117,100 @@ func loadTailcatListenerKey(keyPath string, enabled bool) (*tailcat.PrivateKey, 
 // short human-readable result to out. It returns 0 when the config loads
 // without error and 1 otherwise. It does not start the server, detect
 // hardware, or open a listener.
+// reloadableServer is the slice of *server.Server the reload path drives.
+type reloadableServer interface {
+	Shutdown(timeout time.Duration) error
+	StartPreload()
+}
+
+// finalizeReload tears down the previous server (and store, when reopened)
+// before starting preloads on the replacement server so old upstream processes
+// release their ports and GPUs first.
+func finalizeReload(old, next reloadableServer, oldStore io.Closer, timeout time.Duration, proxyLog *logmon.Monitor) {
+	if old != nil {
+		if err := old.Shutdown(timeout); err != nil && proxyLog != nil {
+			proxyLog.Warnf("error shutting down old server during reload: %v", err)
+		}
+	}
+	if oldStore != nil {
+		if err := oldStore.Close(); err != nil && proxyLog != nil {
+			proxyLog.Warnf("error closing old store during reload: %v", err)
+		}
+	}
+	if next != nil {
+		next.StartPreload()
+	}
+}
+
+// listenURL formats a listen address as a URL for the startup log. An empty
+// host (the ":8080" default listens on every interface) would print
+// "http://:8080", which is not a valid URL, so it is shown as localhost.
+func listenURL(scheme, addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return scheme + "://" + addr
+	}
+	if host == "" {
+		host = "localhost"
+	}
+	return scheme + "://" + net.JoinHostPort(host, port)
+}
+
 func runValidate(configPath, configDir string, out io.Writer) int {
 	cfg, err := config.LoadConfigSources(configPath, configDir)
 	if err != nil {
 		fmt.Fprintf(out, "config validation failed: %v\n", err)
 		return 1
 	}
+	// Builds the auth hooks too, as startup does: a hook such as authFile
+	// reads its own file and stops startup when that file is missing or
+	// invalid (upstream #1453).
+	if _, err := auth.NewHooks(cfg.EffectiveAuth(), nil); err != nil {
+		fmt.Fprintf(out, "config validation failed: building auth hooks: %v\n", err)
+		return 1
+	}
 	fmt.Fprintf(out, "config is valid: %d model(s), %d peer(s)\n", len(cfg.Models), len(cfg.Peers))
+	return 0
+}
+
+// runPrintConfig prints the resolved configuration, or the subtree at a dotted
+// path, with credentials redacted. A path of "." or "" selects the whole
+// config; a leading "." on a longer path is accepted so jq-style paths work
+// too. It loads the config with the same checks as -validate, so it also
+// covers -validate.
+func runPrintConfig(configPath, configDir, path string, out io.Writer) int {
+	cfg, err := config.LoadConfigSources(configPath, configDir)
+	if err != nil {
+		fmt.Fprintf(out, "failed to load config: %v\n", err)
+		return 1
+	}
+
+	// Every macro is already expanded where it is used. Leaving out the
+	// declarations keeps a credential stored in an innocently named macro
+	// from being printed under macros:.
+	cfg.Macros = nil
+	for id, m := range cfg.Models {
+		m.Macros = nil
+		cfg.Models[id] = m
+	}
+
+	path = strings.TrimPrefix(path, ".")
+	text, found, err := cfg.RedactedYAML(path)
+	if err != nil {
+		fmt.Fprintf(out, "printing config failed: %v\n", err)
+		return 1
+	}
+	if !found {
+		keys := cfg.ConfigTopLevelKeys()
+		slices.Sort(keys)
+		fmt.Fprintf(out, "config path %q not found; top-level keys: %s\n",
+			path, strings.Join(keys, ", "))
+		return 1
+	}
+	if _, err := io.WriteString(out, text); err != nil {
+		fmt.Fprintf(os.Stderr, "writing config failed: %v\n", err)
+		return 1
+	}
 	return 0
 }
 
@@ -124,7 +224,17 @@ func main() {
 	flagVersion := flag.Bool("version", false, "show version and exit")
 	flagWatchConfig := flag.Bool("watch-config", false, "reload config on file change")
 	flagValidate := flag.Bool("validate", false, "validate the config file and exit (without starting the server)")
+	flagPrintConfig := flag.String("print-config", "", "print the resolved config with secrets redacted and exit; . for all, or a dotted path such as models.<id>")
 	flag.Parse()
+
+	// -print-config "" must still print, so check whether the flag was given
+	// rather than whether its value is empty.
+	printConfig := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "print-config" {
+			printConfig = true
+		}
+	})
 
 	if *flagVersion {
 		fmt.Printf("version: %s (%s), built at %s\n", version, commit, date)
@@ -134,6 +244,10 @@ func main() {
 	if *flagConfig == "" && *flagConfigDir == "" {
 		slog.Error("at least one of -config or -config-dir must be provided")
 		os.Exit(1)
+	}
+
+	if printConfig {
+		os.Exit(runPrintConfig(*flagConfig, *flagConfigDir, *flagPrintConfig, os.Stdout))
 	}
 
 	if *flagValidate {
@@ -221,18 +335,18 @@ func main() {
 		proxyLog.Warnf("failed to set up process tree cleanup: %v", err)
 	}
 
-	// perfMon outlives config reloads; its config is updated in place.
-	var perfMon *perf.Monitor
-	if !cfg.Performance.Disabled {
-		perfMon, err = perf.New(cfg.Performance, proxyLog)
-		if err != nil {
-			slog.Error("failed to create performance monitor", "error", err)
-			os.Exit(1)
-		}
-		perfMon.Start()
-	} else {
+	// perfMon outlives config reloads; its config is updated in place, so a
+	// reload can also turn monitoring on or off.
+	perfMon, err := perf.NewController(cfg.Performance, monitor.New, proxyLog)
+	if err != nil {
+		slog.Error("failed to create performance monitor", "error", err)
+		os.Exit(1)
+	}
+	if cfg.Performance.Disabled {
 		proxyLog.Info("performance monitoring is disabled")
 	}
+	perfMon.Start()
+	defer perf.WatchProcesses(perfMon)()
 
 	buildInfo := server.BuildInfo{Version: version, Commit: commit, Date: date}
 
@@ -241,11 +355,16 @@ func main() {
 	// depend on cfg.
 	referenceDocs := docagent.NewWithSchema(docs.Files, docsConfigSchema)
 
-	initialStorePath := configStorePath(cfg)
-	initialStore, err := store.New(initialStorePath)
+	initialStorePaths := configStorePaths(cfg)
+	initialStore, err := sqlite.New(initialStorePaths.activity, initialStorePaths.captures)
 	if err != nil {
 		slog.Error("failed to create store", "error", err)
 		os.Exit(1)
+	}
+	// One-time import of pins recorded by the pre-port store. Best-effort:
+	// a failed import never blocks startup.
+	if err := server.MigrateLegacyPinnedCaptures(initialStore, initialStorePaths.activity, initialStorePaths.captures); err != nil {
+		slog.Warn("legacy pinned capture import", "error", err)
 	}
 
 	initialSrv, err := server.New(cfg, logs, perfMon, initialStore, buildInfo, hardwareSnapshot, referenceDocs)
@@ -259,7 +378,7 @@ func main() {
 	var activeMu sync.RWMutex
 	activeSrv := initialSrv
 	activeStore := initialStore
-	activeStorePath := initialStorePath
+	activeStorePaths := initialStorePaths
 
 	tailcatHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		activeMu.RLock()
@@ -298,6 +417,7 @@ func main() {
 		initialSrv.SetTailcatAddress(activeTailcat.Address())
 		proxyLog.Infof("Tailcat listening on virtual TCP port 80: %s", activeTailcat.Address())
 	}
+	initialSrv.StartPreload()
 
 	httpServer := &http.Server{
 		Addr: listenAddr,
@@ -351,20 +471,23 @@ func main() {
 			perfMon.UpdateConfig(newCfg.Performance)
 		}
 
-		newStorePath := configStorePath(newCfg)
+		newStorePaths := configStorePaths(newCfg)
 		activeMu.RLock()
 		currentStore := activeStore
-		currentStorePath := activeStorePath
+		currentStorePaths := activeStorePaths
 		currentTailcat := activeTailcat
 		activeMu.RUnlock()
 
 		newStore := currentStore
-		storeChanged := newStorePath != currentStorePath
+		storeChanged := newStorePaths != currentStorePaths
 		if storeChanged {
-			newStore, err = store.New(newStorePath)
+			newStore, err = sqlite.New(newStorePaths.activity, newStorePaths.captures)
 			if err != nil {
 				proxyLog.Warnf("failed to create new store during reload: %v", err)
 				return
+			}
+			if err := server.MigrateLegacyPinnedCaptures(newStore, newStorePaths.activity, newStorePaths.captures); err != nil {
+				proxyLog.Warnf("legacy pinned capture import: %v", err)
 			}
 		}
 
@@ -390,19 +513,16 @@ func main() {
 		oldStore := activeStore
 		activeSrv = newSrv
 		activeStore = newStore
-		activeStorePath = newStorePath
+		activeStorePaths = newStorePaths
 		activeMu.Unlock()
 
 		applyLogSettings(newCfg)
 
-		if err := old.Shutdown(shutdownTimeout); err != nil {
-			proxyLog.Warnf("error shutting down old server during reload: %v", err)
-		}
+		var storeToClose io.Closer
 		if storeChanged {
-			if err := oldStore.Close(); err != nil {
-				proxyLog.Warnf("error closing old store during reload: %v", err)
-			}
+			storeToClose = oldStore
 		}
+		finalizeReload(old, newSrv, storeToClose, shutdownTimeout, proxyLog)
 
 		// Notify UI after a short delay so it can refresh model state.
 		time.AfterFunc(3*time.Second, func() {
@@ -455,10 +575,10 @@ func main() {
 	go func() {
 		var startErr error
 		if useTLS {
-			proxyLog.Infof("llama-swap listening with TLS on https://%s", listenAddr)
+			proxyLog.Infof("llama-swap listening with TLS on %s", listenURL("https", listenAddr))
 			startErr = httpServer.ListenAndServeTLS(*flagCertFile, *flagKeyFile)
 		} else {
-			proxyLog.Infof("llama-swap listening on http://%s", listenAddr)
+			proxyLog.Infof("llama-swap listening on %s", listenURL("http", listenAddr))
 			startErr = httpServer.ListenAndServe()
 		}
 		if startErr != nil && !errors.Is(startErr, http.ErrServerClosed) {

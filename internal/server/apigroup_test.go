@@ -6,12 +6,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/mostlygeek/llama-swap/internal/cache"
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/hw"
 	"github.com/mostlygeek/llama-swap/internal/store"
@@ -375,22 +375,53 @@ func TestServer_APIMetricsActivity_Empty(t *testing.T) {
 	}
 }
 
+func TestServer_ActivityGraphShortWindows(t *testing.T) {
+	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
+	for _, window := range []struct {
+		name            string
+		length, seconds int64
+	}{{"1h", 3600, 300}, {"12h", 43200, 1800}} {
+		for _, endpoint := range []string{"overview", "diagnostics"} {
+			t.Run(endpoint+"/"+window.name, func(t *testing.T) {
+				w := httptest.NewRecorder()
+				s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/metrics/"+endpoint+"?window="+window.name, nil))
+				if w.Code != http.StatusOK {
+					t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+				}
+				var got store.ActivityOverview
+				if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+					t.Fatal(err)
+				}
+				if got.End-got.Start != window.length || got.BucketSeconds != window.seconds {
+					t.Fatalf("window length = %d, bucket seconds = %d", got.End-got.Start, got.BucketSeconds)
+				}
+			})
+		}
+	}
+}
+
 func TestServer_APIMetricsActivity(t *testing.T) {
 	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
 	s.metrics.enableCaptures = true
-	s.metrics.captureCache = cache.New(1024 * 1024)
+	s.metrics.maxCaptureBytes = 1024 * 1024
 
-	storedM1, ok := s.metrics.queueMetrics(ActivityLogEntry{
+	entryM1 := ActivityLogEntry{
 		Timestamp: time.Unix(1, 0),
 		Model:     "m1",
 		ReqPath:   "/v1/chat/completions",
 		Tokens:    TokenMetrics{InputTokens: 1, OutputTokens: 2},
-	})
+	}
+	captureM1 := ReqRespCapture{
+		ID:      store.NewCaptureID(entryM1.Timestamp),
+		ReqPath: entryM1.ReqPath,
+	}
+	entryM1.CaptureID = captureM1.ID
+	if ok := s.metrics.addCapture(context.Background(), captureM1, entryM1.Timestamp, false); !ok {
+		t.Fatal("addCapture failed")
+	}
+	storedM1, ok := s.metrics.queueMetrics(entryM1)
 	if !ok {
 		t.Fatal("queueMetrics m1 failed")
-	}
-	if ok := s.metrics.addCapture(ReqRespCapture{ID: storedM1.ID, ReqPath: "/v1/chat/completions"}); !ok {
-		t.Fatal("addCapture failed")
 	}
 	if _, ok := s.metrics.queueMetrics(ActivityLogEntry{
 		Timestamp: time.Unix(2, 0),
@@ -768,4 +799,137 @@ func TestServer_APILogEvents_InvalidStream(t *testing.T) {
 			t.Errorf("%s: status = %d, want 400", target, w.Code)
 		}
 	}
+}
+
+func TestServer_HandleAPIDeleteCapture(t *testing.T) {
+	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
+	// The handler reads the activity row from s.store and the capture from
+	// s.metrics' captures database; they must stay the same store, so the
+	// default monitor is reused with captures turned on.
+	s.metrics.enableCaptures = true
+	captureID := s.metrics.newCaptureID(testClock)
+	stored, ok := s.metrics.queueMetrics(ActivityLogEntry{
+		Timestamp: testClock,
+		Model:     "m1",
+		ReqPath:   "/v1/chat/completions",
+		CaptureID: captureID,
+	})
+	if !ok {
+		t.Fatal("queueMetrics failed")
+	}
+	if !s.metrics.addCapture(context.Background(), ReqRespCapture{ID: captureID, ReqPath: "/v1/chat/completions"}, testClock, false) {
+		t.Fatal("addCapture failed")
+	}
+	activityID := strconv.Itoa(stored.ID)
+
+	for range 2 {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, "/api/captures/"+activityID, nil))
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204", w.Code)
+		}
+	}
+
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/captures/"+activityID, nil))
+	if w.Code != http.StatusNotFound {
+		t.Errorf("get after delete: status = %d, want 404", w.Code)
+	}
+
+	w = httptest.NewRecorder()
+	s.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, "/api/captures/abc", nil))
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("invalid id: status = %d, want 400", w.Code)
+	}
+
+	s.metrics.enableCaptures = false
+	w = httptest.NewRecorder()
+	s.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, "/api/captures/"+activityID, nil))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("captures disabled: status = %d, want 503", w.Code)
+	}
+}
+
+func TestServer_APIToolStats(t *testing.T) {
+	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
+
+	// Seed observations across two models and one older window boundary.
+	err := s.store.ToolCalls().Insert(context.Background(), 1, time.Unix(1000, 0), "m1", []store.ToolCallRecord{
+		{ToolName: "mcp__fs__read_file", Source: "mcp:fs", Target: "/etc/hosts", Outcome: store.ToolCalled, CallIndex: 0},
+		{ToolName: "mcp__fs__read_file", Source: "mcp:fs", Target: "/etc/passwd", Outcome: store.ToolCalled, CallIndex: 1},
+		{ToolName: "glob", Source: "local", Outcome: store.ToolOffered, CallIndex: -1},
+	}, 0)
+	if err != nil {
+		t.Fatalf("insert m1: %v", err)
+	}
+	err = s.store.ToolCalls().Insert(context.Background(), 2, time.Unix(2000, 0), "m2", []store.ToolCallRecord{
+		{ToolName: "docs__search", Source: "docs", Outcome: store.ToolCalled, CallIndex: 0},
+	}, 0)
+	if err != nil {
+		t.Fatalf("insert m2: %v", err)
+	}
+
+	t.Run("totals and ranking", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/metrics/tools", nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+		}
+		var got store.ToolCallStats
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.TotalCalls != 3 || got.TotalOffered != 1 {
+			t.Fatalf("totals = %d/%d, want 3/1", got.TotalCalls, got.TotalOffered)
+		}
+		if len(got.ByTool) == 0 || got.ByTool[0].Name != "mcp__fs__read_file" || got.ByTool[0].Calls != 2 {
+			t.Fatalf("by_tool[0] = %+v", got.ByTool[0])
+		}
+		if got.ByTool[0].LastTS != 1000 {
+			t.Fatalf("last_ts = %d, want 1000", got.ByTool[0].LastTS)
+		}
+		if len(got.TopTargets) != 2 || got.TopTargets[0].Target != "/etc/hosts" {
+			t.Fatalf("top_targets = %+v", got.TopTargets)
+		}
+	})
+
+	t.Run("model filter", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/metrics/tools?model=m2", nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d", w.Code)
+		}
+		var got store.ToolCallStats
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.TotalCalls != 1 || len(got.ByTool) != 1 || got.ByTool[0].Name != "docs__search" {
+			t.Fatalf("filtered stats = %+v", got)
+		}
+	})
+
+	t.Run("after filter", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/metrics/tools?after="+time.Unix(1500, 0).UTC().Format(time.RFC3339), nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d", w.Code)
+		}
+		var got store.ToolCallStats
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.TotalCalls != 1 {
+			t.Fatalf("after-filter totals = %d, want 1", got.TotalCalls)
+		}
+	})
+
+	t.Run("bad params", func(t *testing.T) {
+		for _, query := range []string{"?limit=0", "?limit=101", "?after=nope"} {
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/metrics/tools"+query, nil))
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("%s: status = %d, want 400", query, w.Code)
+			}
+		}
+	})
 }

@@ -34,13 +34,14 @@ type Swapper interface {
 	// live: every process that is not stopped, unioned with the targets of
 	// in-flight swaps the scheduler has already committed to (which are not yet
 	// visible in process state). The planner does not inspect process state
-	// itself. Pure decision; must not log.
-	EvictionFor(target string, running []string) []string
+	// itself. inFlight holds request counts by model and is read-only for the
+	// duration of the call. Pure decision; must not log.
+	EvictionFor(target string, running []string, inFlight map[string]int) []string
 
 	// OnSwapStart runs once at the start of every swap, with the same running
-	// set EvictionFor was given for this decision. Planners may log their
-	// decision here at whatever verbosity they choose.
-	OnSwapStart(target string, running []string)
+	// set and in-flight counts EvictionFor was given for this decision.
+	// Planners may log their decision here at whatever verbosity they choose.
+	OnSwapStart(target string, running []string, inFlight map[string]int)
 }
 
 // Scheduler decides what happens to each event the router's run loop receives.
@@ -58,6 +59,17 @@ type Scheduler interface {
 	OnSwapDone(ev SwapDone)
 	// OnServeDone handles a tracked ServeHTTP finishing (in-flight decrement).
 	OnServeDone(ev ServeDoneEvent)
+	// Evictions reports, for each target, what starting it would cost right
+	// now: the models that would be stopped, their total evict_cost, and the
+	// target's state. Read-only: it never queues, starts or stops anything.
+	// Unknown targets are omitted from the result.
+	Evictions(targets []string) map[string]Eviction
+
+	// OnBusyTick is a periodic nudge that lets the scheduler retry requests it
+	// queued because their swap would have evicted a busy model. Models that
+	// are busy for reasons no open request represents (see Effects.Busy)
+	// produce no event when they become idle, so the router ticks instead.
+	OnBusyTick()
 	// OnUnload reconciles scheduler state for an unload, stops the targeted
 	// processes via Effects, and drains the queue. It must block until the
 	// targeted processes have stopped.
@@ -66,6 +78,18 @@ type Scheduler interface {
 	// swap waiters and queued requests). Process teardown is the baseRouter's
 	// responsibility.
 	OnShutdown(err error)
+}
+
+// Eviction describes what serving a target would cost at the moment it was
+// computed. Models is nil when the target can serve without stopping anything,
+// including when it is already running. Cost is the sum of evict_cost for
+// Models, so it can be zero even when Models is not empty. State is the
+// target's process state, reported as StateStarting while a swap to it is in
+// flight but not yet visible in process state.
+type Eviction struct {
+	Models []string
+	Cost   int64
+	State  process.ProcessState
 }
 
 // Effects is implemented by the baseRouter. The scheduler calls back through it
@@ -79,6 +103,10 @@ type Effects interface {
 	// shut down, keyed by model ID. The scheduler uses it to build the running
 	// set it hands the Swapper.
 	RunningModels() map[string]process.ProcessState
+	// Busy reports whether a model's process says it is still working on
+	// something that no in-flight request represents, such as a queued job of
+	// an asynchronous API. A busy model is not evicted. It must not block.
+	Busy(modelID string) bool
 	// StartSwap launches the swap goroutine for modelID, stopping evict first.
 	StartSwap(modelID string, evict []string)
 	// GrantError responds to a caller with an error.
@@ -115,6 +143,11 @@ type HandlerReq struct {
 	Admit      chan error
 	Respond    chan HandlerResp
 	PositionCh chan int
+	// NoEvict rejects the request at admission with swaputil.ErrWouldEvict
+	// when serving it would stop another model, wait behind an in-flight swap
+	// or jump the queue. A ready model, or a swap already starting it, is
+	// served as usual.
+	NoEvict bool
 }
 
 // HandlerResp is the routing decision returned to a HandlerReq's caller: either

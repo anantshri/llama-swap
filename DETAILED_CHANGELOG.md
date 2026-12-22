@@ -5,6 +5,1217 @@ High-level summaries live in [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
+## 2026-12-22 — Hotfix 3: two Windows-only test failures (PR #32 CI)
+
+1. auth: writeAuthFile retries os.Rename on Windows ("Access is denied")
+   — Windows denies renaming over a file another goroutine holds open,
+   and the concurrent-reload test's reader does exactly that.
+2. config: TestConfig_LoadWindows now resets the derived peerModels
+   index before the whole-struct comparison, mirroring the posix twin
+   (LoadConfig initializes the index since the peer-catalogs port).
+Both are Linux-invisible; GOOS=windows go vet type-checks them.
+
+## 2026-12-22 — Hotfix 2: flaky streamed tool-call test (Windows CI)
+
+**Symptom.** go-ci-windows failed with exit 2 on PR #32 (head 330b9bf).
+
+**Root cause.** `toolCallsFromSSE` built its records by ranging over a
+Go map — iteration order is randomized — while
+`TestExtractToolRecords_StreamedCallsAccumulatePerIndex` asserted the
+records in `CallIndex` order. The test passed `-short` runs by luck and
+failed full-suite runs; reproduced locally with
+`go test -count=1 ./internal/...`.
+
+**Fix.** `toolCallsFromSSE` now collects the stream indexes, sorts them,
+and emits the records in `CallIndex` order — deterministic for the test
+and for API consumers reading activity metadata downstream. Verified
+with 4 consecutive full-suite runs (all green).
+
+## 2026-12-22 — CI wiring: UI selftests via Playwright
+
+**What.** The browser test suite embedded in the UI
+(`internal/server/ui_dist/__selftest.html`, 175 checks) now runs in CI:
+`.github/workflows/ui-selftest.yml` builds the binary, starts it with a
+minimal test config, and drives `scripts/ci/ui-selftest.py` (Playwright +
+headless Chromium).
+
+**Why.** The blank-UI hotfix shipped because the selftest page is
+browser-only and nobody ran it. Two guards now close that gap: the Go
+import-graph test (part of go-ci) and this workflow.
+
+**Design notes.**
+- The selftest page imports its own module set and never loads
+  `main.js`/`signinGate.js` — proven by running the suite against a
+  deliberately broken build: 175/175 green while the UI was blank. So the
+  runner has a dedicated app-mount phase: load `/ui/`, assert `#app`
+  mounted, zero console errors, zero 4xx/5xx subresource requests. That
+  phase catches the blank-page class; the selftests catch behavioral
+  regressions.
+- Probe-hardening from the review loop: the peer-response drain in the
+  fleet probe and this runner both bound reads; the runner fails when
+  fewer than `--min-tests` (default 150) tests ran, so a silently empty
+  page can't pass.
+- The workflow follows the house style: pinned action SHAs, path
+  filters (ui_dist, ui*.go, the runner script, the workflow itself),
+  Linux only, server logs on failure, server always stopped.
+- `make ui-selftest` runs the same thing locally (config printf order
+  fixed before first use: config is written before the server starts).
+
+**Verification.** The committed runner script was executed against the
+built binary in this container: PASS (175/175, exit 0) with the fixed
+UI, and FAIL (exit 1: empty #app + the 404 on /ui/uiAuth.js) against a
+deliberately broken rebuild. The workflow YAML parses; the recipe's
+shell logic was executed directly (make itself is not installed in this
+container — worth a local `make ui-selftest` sanity run).
+
+## 2026-12-22 — Hotfix: blank web UI (bad import in signinGate.js)
+
+**Symptom.** The web UI rendered an empty `#app`: `/ui/uiAuth.js` 404,
+`/ui/js/uiAuth.js` 200.
+
+**Cause.** `js/signinGate.js` imported `"../uiAuth.js"` — resolving one
+directory above `js/` — instead of `"./uiAuth.js"`. ES module graphs fail
+wholesale on one unresolvable specifier, so `main.js` never executed.
+
+**Fix.** Corrected the specifier, and added
+`TestServer_UIModuleImportsResolve` in `ui_test.go`: it walks every
+`.js` file in the embedded UI (fs.WalkDir over the embed FS rooted at
+ui_dist), extracts relative import specifiers (static `from`/`import`
+and dynamic `import()`), resolves them against the module's directory,
+and fails on any that do not exist or escape `ui_dist`. The
+`found < 100` floor guards against the walk silently covering nothing.
+
+**Verification.**
+- Regression proven both ways: reintroducing `../uiAuth.js` fails the
+  test with a precise message; the fixed import passes.
+- Real-browser verification with Chromium (Playwright, headless) against
+  the built binary (`build/llama-swap` + a test config): `#app` mounts,
+  all 10 nav tabs render, zero console errors, zero 4xx subresource
+  requests, and `/ui/__selftest.html` runs **175/175 UI selftests green**
+  (including the new Tools & MCP and Fleet groups from #30/#31).
+
+## 2026-12-22 — Hard session part 11: fleet tab (issue #31)
+
+**What.** A Fleet UI tab plus `GET /api/fleet`: server-side probing of
+every configured peer with live/upstream/unreachable classification, per
+the user's decisions (reachable non-llama-swap peers shown as "upstream,
+no stats"; hardware panels fetched for live peers).
+
+**How.**
+- `internal/server/fleet.go`: concurrent probes (semaphore 8, request
+  context bounded), 3s version probe / 5s stats+hardware fetches
+  (deliberately NOT the peers' 60s responseHeader timeout), URL joining
+  via `ProxyURL.JoinPath` mirroring the ReverseProxy base-path semantics,
+  API key injected with the same headers routing uses. A non-2xx or
+  non-JSON version answer classifies "upstream"; transport errors are
+  "unreachable" with the error text. 4s TTL cache shares one probe round
+  across dashboards. Rows carry configured + catalog-discovered model IDs
+  and the peer's catalog status (block 11). Proxy URLs and API keys are
+  never serialized.
+- Limitation: tailcat-transport peers need the tailcat dialer and are not
+  probed by this plain client (documented in the handler comment).
+- UI: `pages/fleet.js` (10s polling, per-peer cards, fleet totals over
+  live peers only — each peer carries its own pricing so costs are never
+  summed), NAV entry, `getFleet()`, CSS in newpages.css, selftest group.
+
+**Verification.** `fleet_test.go`: classification (live/upstream/
+auth-failing/dead), sort order, credential non-leakage, TTL cache shares
+one probe round, empty-config shape. Full gate suite green.
+
+## 2026-12-22 — Hard session part 10: tool & MCP stats (issue #30)
+
+**What.** Inline extraction and persistence of tool call observations, a
+Tools & MCP section on the Stats page, and the `toolStatsMaxRows`
+retention knob (user decision: retention is independent of activity
+pruning; both called + offered recorded; raw Anthropic passthrough
+extraction deferred to phase 2).
+
+**How.**
+- store: `00013_create_tool_calls.sql` (activity_id, ts, model, tool_name,
+  source, target, outcome called|offered, call_index) + 3 indexes;
+  `ToolCallRepository` (Insert/Stats/Prune) with row-cap trimming at
+  insert (`DELETE id < (Nth newest id)`); wired into `store.Store`.
+- extractor `internal/server/toolstats.go`: offered from request `tools[]`
+  (deduped), called from response `choices[].message.tool_calls[]`, legacy
+  `function_call`, and streamed `delta.tool_calls` accumulated per index;
+  source grouping via `mcptools.SplitName` + the `mcp__<server>__<tool>`
+  convention; target = first of path/filePath/file_path/file/target_file/
+  filename/notebook_path/paths[0], capped at 512 B; raw arguments never
+  stored. Bounded at 64 records/request.
+- swaputil: request bodies restored after parsing are now typed
+  `MemBody` so server code can re-read an already-buffered body safely
+  (`IsMemBody`/`ReadBufferedBody`); passthrough's memBody aliases it.
+- metrics: `recordToolCalls` runs after the activity row is stored
+  (needs `stored.ID`), re-reads the buffered request body when captures
+  are disabled; failures warnf only.
+- api: `GET /api/metrics/tools` (operator; ?model/?limit/?after/?before)
+  + route-table entry + handler tests + e2e test (chat request -> store).
+- ui: stats.js Tools & MCP card (three tables), api.js getToolStats(),
+  CSS grid, __selftest.html group.
+
+**Verification.** extractor/store/handler/e2e tests; docagent golden;
+full gate suite green (32 pkgs, gosec x3 = 0, aidc-scan, gitleaks).
+
+**Notes.** Called counts come from responses only — request-side counting
+would multiply by conversation replay length. /upstream passthrough
+requests record called tools but not offered (their bodies stream;
+documented).
+
+## 2026-12-22 — Hard session part 9: maxRequestBodyMB + passthrough hangup (#1249, #1424)
+
+**What.** Ported the configurable request-body limit (#1249) and the
+passthrough hangup detection that depends on it (#1424, fixes #1415).
+
+**How.**
+- config: `maxRequestBodyMB` (default 250, >= 1) + `MaxRequestBodyBytes()`;
+  validation rejects 0/negative; schema entry, config.example.yaml section
+  (docagent section-key list updated) and upstream's KB guide ported.
+- contenttype: cap parameterized (`bodyTooLarge(maxBytes)`,
+  `bodyTooLargeFrom` mapping `*http.MaxBytesError` to a 413); the model
+  chain, translated dispatch (fork extension) and the tailcat guard pass
+  `s.cfg.MaxRequestBodyBytes()`.
+- #1424: new passthrough.go — `serveLocalPassthrough` pre-checks the
+  global pause (fork: locks, not upstream's pause) and reads an HTTP/1.x
+  body up to the limit before dispatch; over-limit bodies stream with the
+  read part prepended; HTTP/2 and peer requests untouched; capture-read
+  bodies are marked `memBody` by the metrics middleware so they are not
+  copied twice. /upstream, /comfyui and /audiocpp dispatch through it.
+- Tests: upstream's passthrough_test.go ported (hangup over HTTP/1.1 and
+  HTTP/2, under/at/over limit, chunked, read error), config
+  limit tests; whole-config test literals gained MaxRequestBodyMB.
+- .gitleaksignore: config.example.yaml nodekey fingerprint re-lined after
+  the example grew.
+
+**Commands.** Full gate suite green (32 pkgs, gosec x3 = 0, aidc-scan,
+gitleaks working tree + history clean).
+
+**Notes.** This clears the last big upstream delta: #1506 and the usage
+package were verified already synced this session.
+
+## 2026-12-22 — Hard session part 8: capture deletion (#1431)
+
+**What.** Ported upstream #1431: DELETE /api/captures/{id} plus the
+capture-dialog Delete button and post-delete View-button hiding.
+
+**How.**
+- `deleteCaptureByID` on metricsMonitor ported verbatim (no request
+  context: the repository adjusts its in-memory size total after the
+  delete, so a hung-up client must not leave bytes counted). The store's
+  `CaptureRepository.Delete` (RETURNING-based size accounting) already
+  existed from the store block.
+- Fork adaptation: {id} is the activity row ID (resolving the row's
+  capture_id first), matching the fork's GET/pin/unpin convention and the
+  UI; upstream addresses the capture ID string directly.
+- Route registered `DELETE /api/captures/{id}` under grant.Operator;
+  route-table coverage entry added.
+- UI: `deleteCapture()` in api.js (tolerates 404 for already-pruned
+  captures); captureDialog gains a confirming Delete button wired through
+  `open(capture, {activityID, onDeleted})`; activityTable hides a deleted
+  capture's View button until the next server refresh.
+- `TestServer_HandleAPIDeleteCapture` ported, adapted: one store
+  (s.metrics must not be swapped for a monitor with its own store, or the
+  handler's activity lookup misses the row).
+
+**Commands.** Full gate suite green (32 pkgs, gosec x3 = 0, aidc-scan,
+gitleaks).
+
+## 2026-12-22 — Hard session part 7: activity graphs + diagnostics (#1435)
+
+**What.** Ported upstream #1435's server endpoints (`GET
+/api/metrics/overview`, `GET /api/metrics/diagnostics`) and a vanilla
+JS/SVG Activity-graphs UI; the store contracts and SQLite implementations
+were already landed in the store block (block 6).
+
+**Why.** Upstream's Activity page gained window graphs (requests/tokens
+timelines, model share donut, hourly token heatmap) and diagnostics (token
+ratios, latency, prompt-size speeds, route/task status groups, per-model
+cards); the fork had the data layer but neither the API nor any rendering.
+
+**How.**
+- `activityGraphWindow` parses ?window= (1h/12h/24h/7d/30d; span+bucket
+  pairs) and ?timezone=; handlers `handleAPIActivityOverview`/
+  `handleAPIActivityDiagnostics` encode the store payloads; both routes
+  registered under `grant.Operator`; repeated ?model= scopes graphs.
+- Route-table coverage test entries re-added; upstream's
+  `TestServer_ActivityGraphShortWindows` ported.
+- UI: new `ui_dist/js/components/activityGraphs.js` (vanilla port of
+  upstream's ActivityView/Graphs/TokenHeatmap/DiagnosticGraphs Svelte
+  components): window segmented control, recorded-model chips (repeated
+  ?model=), bucket timelines with error overlay, model-share donut,
+  weekday x hour output-token heatmap (local time), token-ratio bars,
+  latency p50/p95 overlay, prompt-size speed cards, route/task groups,
+  per-model diagnostic cards. `api.js` gained
+  getActivityOverview/getActivityDiagnostics; `pages/activity.js` mounts
+  the component and refreshes it on SSE revisions/reconnects. CSS block
+  appended to app.css. Dynamic strings escaped via escapeHtml (peer
+  catalog model names are remote data).
+- Heatmap renders only when an hourly series exists: the store emits
+  hourly_tokens when the window bucket is coarser than an hour (7d/30d);
+  the 24h window reuses its hourly buckets; the 1h (5-minute) and 12h
+  (30-minute) windows intentionally skip the section.
+
+**Commands.** `go build ./...`, `go test -short ./...` (32 pkgs ok),
+`GOOS=linux|darwin|windows gosec` all 0, `aidc-scan` clean, gitleaks clean.
+
+**Verification.** `TestServer_ActivityGraphShortWindows` (window math,
+both endpoints), route-table entries enforced, 611 server tests pass.
+
+**Notes.** Deliberately narrower than upstream's Svelte UI: no comparison
+view or model dots; the fork's table/stats cards stay as-is.
+
+## 2026-12-22 — Hard session part 6: realtime proxying + grant-aware model listing
+
+**What.** Ported upstream's `/v1/realtime` websocket support (#1299/#1310)
+and the grant-aware `/v1/models` listing that upstream's auth chain implies.
+
+**Why.** OpenAI Realtime API clients (speech transcription over websockets)
+could not reach models through the proxy; and after the auth port (block 8)
+the model listing still showed every model to every key, unlike upstream
+where a client's model picker matches its grants.
+
+**How.**
+- `internal/server/realtime.go` + `realtime_defer.go` ported verbatim: a
+  read-only websocket frame tap wraps the hijacked connection
+  (`realtimeConn`), a `realtimeSession` tallies tokens/session/replies/
+  audio-seconds, and one activity row is filed when the socket closes.
+  `deferRealtimeModel` holds dispatch until the first `session.update`
+  names a model.
+- `responseBodyCopier.Hijack` now records the 101 status and swaps in the
+  tap; the metrics middleware meters `GET /v1/realtime` upgrades and calls
+  `recordRealtime` (refused upgrades fall through to normal recording).
+- `/v1/models` listing: ported `modelNameGranted`/`grantedModelID` and
+  upstream's per-name checks — models, aliases (each checked on its own),
+  peer FQNs, selectors and profile pinned names all filter by grants.
+- Route-table coverage test: added the fork-only routes (ollama-compat,
+  capture pinning, PWA assets, pricing) and noted upstream-only routes the
+  fork defers (metrics overview/diagnostics with #1435, capture deletion).
+- Windows gosec debt from earlier ports cleared: `d3dkmt_windows.go` and
+  `pdh_windows.go` got per-line `#nosec` markers (Win32 syscall plumbing,
+  bounded conversions, best-effort handle releases); realtime's
+  RFC 6455-mandated SHA-1 handshake digest suppressed for gosec and
+  semgrep. Ledger re-synced (G103 x23, G104 x22, G115 x22, new G401/G505).
+- `.gitleaksignore`: fingerprints for synthetic keys in ported test
+  fixtures and upstream-history test commits; working-tree and full-history
+  gitleaks now both clean.
+
+**Commands.** `go build ./... && go vet ./... && go test -short ./...`
+(32 pkgs ok); `GOOS=linux|darwin|windows gosec ./...` all 0; `aidc-scan`
+clean (semgrep/gosec/gitleaks); `gitleaks detect --no-git` clean.
+
+**Verification.** New upstream tests pass: ws reader reassembly, oversized
+skips, session tallies, token usage, end-to-end upgrade tunnel +
+activity row (`TestServer_Realtime_*`), the deferred-model suite ported
+from upstream's `realtime_defer_test.go` (session.update naming, unknown
+model, 30s timeout, ping/close answers, disconnect cancel), and listing
+filters (`TestServer_ListModelsFilteredByGrants`, `...FollowsPins`).
+
+**Notes.** The realtime playground UI is upstream-Svelte only; the fork's
+vanilla UI gets the feature via the API/SSE surfaces alone. Fork keeps its
+legacy `/api/performance` contract; `metrics overview/diagnostics` arrive
+with the activity-graphs block (#1435).
+
+## 2026-12-21 — Hard session part 5: peer model catalogs
+
+### What
+
+Ported upstream #1363 — peers discover models from each other's listings.
+
+- `internal/config/peer_models.go` (new): catalog config (`path`, `refresh`,
+  `limit`, `transitive`), `add <regex>`/`remove <regex>` model rules,
+  `normalizePeerModels` (an omitted models list defaults to discovery of
+  everything the peer lists), `PeerModelIDs`/`PeerModelRecord`/
+  `DiscoveryPeerFor`, and a shared atomic peer model index
+  (`config.peerModels`) that catalog updates propagate to every Config
+  copy holder.
+- `internal/config/peer.go` replaced with upstream's: `ResolvePeerModel`
+  served from the index, `ValidatePeerNamespace` covering literal +
+  discovered models against local models/aliases/selectors/profile pins,
+  and `Catalog` in PeerConfig.
+- `internal/router/peer_catalog.go` (new): per-peer fetch loop with
+  status tracking (source live/cache, fetched/attempt times, last error),
+  store persistence via KeyValueRepository, manual refresh coalescing and
+  rate limiting, and `Prune` interplay through `peerCatalogCacheTTL`.
+- `internal/router/peer.go` replaced with upstream's by-member routing:
+  FQN and bare-name routes, catalog models routed like literal ones.
+- Server: `peer.StartCatalog(st.Cache(), onChange)` emits
+  `PeerCatalogChangedEvent` (new swaputil event 0x0D) so model listings
+  push again; new `/api/peers` and `/api/peers/{peer}/refresh` endpoints;
+  `/v1/models` renders catalog records through `peerCatalogRecord`, which
+  carries the peer's name/description/context/capabilities into
+  `meta.llamaswap` (fork note: upstream's reasoning-shape normalization
+  omitted — this fork's modelRecord predates it).
+- UI-adjacent: `PeerModelIDs` used for candidate/model listings;
+  `SelectorEnabled` gates fit selectors to the capacity router.
+
+### Commands
+
+    go build ./... && go vet ./...
+    go test -short ./...
+    aidc-scan
+
+### Verification
+
+- Upstream peer/peer_catalog tests green (peer.go 357 lines,
+  peer_catalog.go 391 lines + ported suites).
+- `peerRoutes` test helper mirrors the fork's FQN+bare routing model.
+- Semgrep clean (test-fake upstream echo handlers suppressed inline);
+  gosec 0 ×3 GOOS; gitleaks working-tree clean.
+
+### Notes
+
+- Upstream's peer_test/helpers reference `process.Status.Upstream`, which
+  this fork's process plumbing does not populate yet (upstream fills it
+  from in-process capcompat detection, #1290-era design). The fork's peer
+  hint filling uses `hint.ForURL` of the peer's proxy host instead — same
+  signal for remote providers.
+- Remaining upstream deltas after this block: realtime (#1299/#1310),
+  inference locking (#1521), perf UI, activity graphs UI.
+
+---
+
+## 2026-12-21 — Hard session part 4: perf monitors ported to upstream's pluggable architecture
+
+### What
+
+Ported upstream #1382 — the perf package rewritten as a Controller running
+pluggable monitors (`internal/perf` top-level + `internal/perf/monitor`
+subpackage, ~45 files verbatim), replacing this fork's single-Monitor
+implementation.
+
+- `internal/config/perf.go` replaces `performance.go`: `performance.monitors`
+  entries (`use` + per-monitor settings: paths, socket, common
+  `every`/`disableIdlePause` overrides), `disableIdlePause`,
+  `Validate`, `MonitorNames`, `NewMonitorConfig`. Old `disabled`/`every`
+  keys are unchanged so existing configs keep working.
+- `internal/perf`: `Controller` (Start/Stop/UpdateConfig/SetActive,
+  Snapshot/History of `[]Metric`, stream restart with doubling backoff,
+  stale-monitor detection, prune), `auto.go` platform detection, `active.go`
+  process-watch pausing (`perf.WatchProcesses`), `device.go`, `prune.go`.
+- `internal/perf/monitor/`: per-tool monitors (sysmon, nvidia-smi,
+  rocm-smi, lactd, mactop, ioreg, d3dkmt, sysfs, xpu-smi, testdata-smi)
+  with upstream's full test suite and fixtures. The fork's sysfs provider
+  lives on as `monitor/sysfs_linux.go` (originally a fork contribution
+  upstream integrated).
+- Server: `internal/server/perf_api.go` (upstream's Prometheus `/metrics`
+  from Snapshot) + fork `perf_legacy.go` adapter translating metric history
+  into the legacy `{sys_stats, gpu_stats}` contract so the vanilla
+  Performance page is unchanged; `canSkipCaptures`-gated capture store
+  already handled separately.
+- `llama-swap.go`: `perf.NewController(cfg.Performance, monitor.New,
+  proxyLog)` + `perf.WatchProcesses(perfMon)` (idle pausing follows model
+  activity); `UpdateConfig` on reload unchanged.
+- Removed: `cmd/monitor-test` (used the deleted old API), old perf files
+  (monitor.go/monitor_unix.go/monitor_darwin.go/monitor_windows.go/
+  prometheus.go/types.go/gpu_parse.go and their tests).
+
+### Why
+
+One monitor architecture, upstream's monitors and tests apply verbatim, and
+future upstream monitor additions (intel_gpu_top #938 et al) become simple
+copies. The fork's sysfs provider is preserved upstream-side in this shape.
+
+### Commands
+
+    go build ./... && go vet ./...
+    go test -short ./...
+    GOOS=linux gosec ./...
+    aidc-scan
+
+### Verification
+
+- Upstream perf tests: Controller (29), monitor package tests (sysmon,
+  nvidia-smi, rocm-smi, lactd, mactop, ioreg, d3dkmt, sysfs, xpu-smi,
+  testdata) — all green.
+- Config perf schema tests green (685 in package).
+- Server suite green (545+): the /api/performance legacy contract is
+  covered by `TestSeriesToLegacySnapshots_*` on the adapter.
+- gosec 0 ×3 GOOS (new markers ledgered: G115 d3dkmt/testdatasmi driver
+  counters, G204 operator-configured tool paths, G304 sysfs/PCI table
+  reads, G104/G703 best-effort writes/deadlines); semgrep clean;
+  gitleaks working-tree clean.
+
+### Notes
+
+- `cmd/monitor-test` was removed with the old API it exercised.
+- Upstream's Svelte Performance page consumes the series API; this fork's
+  vanilla page keeps the legacy snapshot shape via `perf_legacy.go`, so
+  the charts needed no changes.
+
+---
+
+## 2026-12-21 — Hard session part 3: auth hooks, grants and UI sign-in sessions
+
+### What
+
+Ported upstream's auth subsystem (#1420, #1428, #1429, #1449, #1453, #1492,
+#1497, #1506, #1510) — the largest remaining structural delta.
+
+- `internal/auth` (+ `auth/grant`) ported verbatim: hook chain
+  (allow/anonymous/apiKeys/authFile), Identity with sealed grants,
+  `grant.Bag` kinds (inference, model patterns, operator, upstream,
+  skipCapture, allowHeaderFlag), authFile with `sha256:` hashed keys
+  re-read at most every 2s, grant hooks (sourceIP, keyName, header,
+  tailcatNode, rules with `&`/`|` expressions), header-flag
+  stripping/propagation.
+- `internal/config`: `auth:`/`grants:`/`ui.session` blocks,
+  `EffectiveAuth()` (legacy `apiKeys:` converts to a single apiKeys hook —
+  unchanged behavior for existing configs), `validateAuth` mutual-exclusion
+  and allow-last ordering, `UI.Session.Validate` with the
+  `ui.session.<field>` error prefix, `decodeStrict` helper, and
+  `RedactedYAML` redaction of auth `keys:` and grant-hook header values
+  (including `when:` expressions via `render(true)`).
+- `internal/swaputil`: `KeySource` + `ExtractAPIKeyWithSource`.
+- `internal/server`: `CreateAuthMiddleware(hooks, grantHooks, sessions,
+  logger)` with cross-site-Basic rejection (#GHSA-g4gp-qf3f-4x4w);
+  `uiSessions` (sign-in/probe/renew/sign-out, AES-GCM sealed cookie,
+  rate-limited sign-in, SSE stream end-at-session); `route_table.go`
+  granting routes (public / Inference / Operator / Upstream / Model
+  checks in dispatch); `canSkipCaptures` gates the capture store; the UI
+  itself is public and gated by the session probe.
+- Fork UI: `uiAuth.js` (port of upstream's uiAuth.ts) + `signinGate.js`
+  gate page; a global fetch interceptor opens the gate on any 401/403 from
+  `/api/`, `/v1/`, `/upstream/` — no per-call-site changes.
+- `-validate` builds the auth hooks (upstream #1453).
+
+### Commands
+
+    go build ./... && go vet ./...
+    go test -short ./...
+    go test ./internal/auth/... ./internal/config/ ./internal/server/
+    GOOS=linux gosec ./...
+    aidc-scan
+
+### Verification
+
+- internal/auth + grant: upstream's full test suite green (109 tests).
+- internal/config: auth/grants/ui.session tests green (671 total).
+- Server suite green (545+): auth middleware via legacy apiKeys compat,
+  capture-pin lifecycle under grants, UI-session flows ported where
+  applicable (the vanilla-UI gate is fork-authored; upstream's Svelte
+  SessionGate has no equivalent here).
+- gosec 0 ×3 GOOS (ledger updated: G115 ×36 with ui_auth seal/unseal
+  round-trip note, G124 ×3 computed cookie attributes, G407 ×1 nil-nonce
+  AES-GCM, G304 ×12 authFile read); semgrep clean; gitleaks working-tree
+  clean.
+
+### Review fixes (fresh-eyes subagent)
+
+Covered in-session: logmon nil-logger panic (nil-receiver guard added),
+hand-built test Servers missing authHooks (mustAuthHooks helper),
+routes()-time hook rebuild so tests that replace s.cfg re-read the chain.
+
+### Notes
+
+- Upstream's Svelte SessionGate has no direct equivalent here; the fork's
+  gate is authored for the vanilla UI in signinGate.js.
+- upstream's `/v1/realtime`, pause/resume locks and capacity router remain
+  queued; this port kept the fork's route inventory with grant mapping.
+
+---
+
+## 2026-12-21 — Hard session part 2: usage parsing ported to internal/server/usage
+
+### What
+
+Completed #1292's parser half, now that the store fields (task/route) and
+the `internal/hint` package exist (batch 6).
+
+- `internal/server/usage` ported verbatim from upstream main (v285-era
+  final state, which already contains everything batch 5 carried inline):
+  15 upstream-specific extractors + auto + openai/anthropic readers, 35
+  fixture files, and upstream's 295-test suite. The batch-5 inline
+  adaptations (FastFlowLM rates, Hipfire timings, 1Cat-vLLM timings, audio
+  quiet-skip, #1399 prefill semantics) are all in this final state — the
+  inline versions were deleted.
+- `metrics.go`: `record()` now resolves the request's upstream
+  (`hint.From` filled by dispatch; local fallback via the new
+  `capcompat.Service.Upstream` reading the cached detection; peers via
+  `hint.ForURL` of the peer proxy host) and hands the response body to
+  `usage.Extract`. The fork's #1231 wall-clock prompt-rate fallback for
+  zero-output requests is preserved as a post-extract step.
+- `parseMetrics`, `buildMetrics`, `processStreamingResponse`,
+  `extractUsageTokens`, `usagePaths`, and `hasJSONBody` removed (~270
+  lines) — superseded by the package (Extract's MIME guard covers #1393;
+  llamaserver.go covers /infill; omlx/tabbyapi/fastflowlm/hipfire/vllm
+  cover the batch-5 rate sources).
+- Old parse-level tests removed; new fork tests: wall-clock fallback via
+  `record()`, non-JSON quiet/warn split, task/route/peer hint recording.
+
+### Why
+
+One parser, upstream's tests, upstream's future fixes apply verbatim. This
+was the last structural gap; remaining upstream deltas (auth chain, perf
+rewrite, realtime, capacity router) are independent feature sessions.
+
+### Commands
+
+    go build ./... && go vet ./...
+    go test -short ./...
+    go test ./internal/server/usage/      # 295 upstream tests
+    GOOS=linux gosec ./...
+    aidc-scan
+
+### Verification
+
+- 295 usage-package tests green (upstream's own fixtures).
+- Server suite green (545, minus the removed parse-level tests, plus the
+  new wall-clock/non-JSON/hint tests).
+- gosec 0 ×3 GOOS; semgrep clean; working-tree gitleaks clean.
+
+### Notes
+
+- `metricsMonitor` gains an `upstreamOf func(modelID) hint.Upstream`
+  callback wired to `capcompat.Service.Upstream` (reads the cached
+  detection; nil-receiver safe). Upstream fills it from process-status
+  plumbing instead — a future alignment when the capcompat service rework
+  session lands.
+- /v1/realtime recording (upstream's recordRealtime + websocket handling)
+  remains not carried.
+
+### Review fixes (fresh-eyes subagent, applied in-session)
+
+- **M1**: `capcompat.Service.Upstream` bypassed the memo (one store read per
+  metered request, re-querying forever for unsupported upstreams) — now
+  served from the memo with `memoEntry.upstream` populated on every fill
+  path (Lookup, Upstream, Refresh success/miss).
+- **M2**: dead `hasJSONBody` with a corrupted doc comment deleted —
+  `usage.Extract` gates content types itself.
+- **L1**: dead `/v1/videos/{video_id}` pattern keys dropped from
+  `meteredRoutes` (GET/DELETE routes the middleware never meters).
+- **L2**: duplicated metadata/selector block in `record()` removed
+  (`newEntry` owns it).
+- **L3**: orphaned comment blocks from the test rewrite removed.
+- **L4**: wall-clock fallback numerator switched to uncached tokens
+  (clamped), matching `TokenMetrics.PromptPerSecond`'s documented
+  semantics.
+
+---
+
+## 2026-12-21 — Hard session: store ported to upstream's repository architecture (+ hint, persisted captures)
+
+### What
+
+The biggest port of the catch-up: `internal/store` replaced by upstream's
+contracts + backend split (#1122 final state at v285-era main), captures
+persisted (#1294), read/write pool split (#1486), and #1292's hint plumbing.
+~2000 lines of upstream code taken verbatim, ~600 lines of fork adaptation.
+
+**New layout**
+
+- `internal/store` — contracts only: `Store` interface grouping
+  `ActivityRepository` / `CaptureRepository` / `KeyValueRepository` /
+  `CacheRepository`, plus the domain types (ActivityLogEntry now carries
+  `Task`/`Route`/`PeerID`/`CaptureID`; TokenMetrics gains `DraftRounds`,
+  `PromptMs`, `DecodeMs`, `QueueMs`, `CacheRestoreMs`, `ReasoningTokens`)
+  and the Overview/Diagnostics contracts for the (future) activity-graphs
+  session.
+- `internal/store/sqlite` — the backend (upstream verbatim): two SQLite
+  files (activity+cache+key_values; captures separate so blobs never share
+  the activity file), goose-managed migrations, read/write pool split
+  (#1486), capture repositories with size accounting (#1294).
+
+**Fork migrations reconciled** — the fork's five pre-port files are kept
+verbatim (existing databases have their goose version rows); upstream's
+00004–00010 land as fork 00006–00012 with identical content, and fork
+00013 (`pins`) goes in the captures database as capture_migrations 00002.
+Pre-port databases migrate in place: goose applies everything above the
+recorded maximum; `pinned_captures` (fork 00002) is left behind and
+imported by the server.
+
+**Fork extensions carried into the new architecture**
+
+- Pins: `CaptureRepository.Pin/Unpin/PinnedIDs` backed by a `pins` table in
+  the captures DB; `Prune` excludes pinned captures; `Delete` cascades the
+  pin. The UI contract is unchanged (pin/unpin by activity row ID; the
+  handlers resolve the row's capture ID).
+- Stats page: `ActivityStats` gains `FirstTimestamp`/`LastTimestamp`/
+  `Models []ActivityModelStats`; the sqlite backend computes them
+  (ported from the old store's queries; per-model speed averages only over
+  rows that reported rates).
+- `ActivityRepository.Get(ctx, id)` (fork) for the pin handler.
+- `store.ActivitySortColumn` kept; the sort-key list merged (fork's
+  `duration` + upstream's task/phase keys).
+- `ActivityLogEntry.Pinned` overlay preserved.
+
+**Server rewiring**
+
+- `server.New` takes `store.Store` (interface); metrics monitor too.
+- Capture flow (upstream #1294 model): `store.NewCaptureID(timestamp)` →
+  `Captures().Put` → activity row inserted with `capture_id` (capture
+  BEFORE insert — required so the row carries its ID); `Captures().Prune`
+  bounds total size by `captureBuffer`. The RAM cache tier was removed.
+- Activity pruning keeps the in-memory-store-only guard (upstream parity,
+  restored during review): a disk store never truncates history to
+  `metricsMaxInMemory`; capture pruning always runs (bounded disk).
+- `internal/hint` (upstream #1292): metrics middleware creates the hint
+  context; `localPeerHandler` records local-vs-peer + peer ID;
+  `meteredRoutes` maps endpoints to `hint.Task` (fork adds `TaskVideo` for
+  the /v1/videos surface; upstream's realtime route is not carried).
+- `MigrateLegacyPinnedCaptures` (server, startup + reload): reads the
+  legacy `pinned_captures` blobs (zstd+CBOR of the OLD int-ID struct —
+  decoded via a legacy-shaped struct because fxamacker keys by field
+  name), stores each under a fresh capture ID, pins it, links the
+  activity row's `capture_id`, and clears imported legacy rows. Skipped
+  when captures are not persisted (in-memory pins would vanish on
+  restart); per-row failures keep the legacy row for retry.
+- `config.store.persistCaptures` + `CapturesPath()` (upstream): captures DB
+  path derived as `<path>_captures`; default off (memory captures).
+- `sqlite.New(path, capturesPath)` with goose `Up` above the recorded
+  version — pre-port databases migrate without data loss for activity rows.
+
+### Why
+
+This was the last structural gap to upstream: every future port (activity
+graphs #1435, capture deletion #1431, pause locks #1521, task-aware
+Activity views) is built on this layout. Porting it now — adapted rather
+than verbatim, because upstream's server is interwoven with the auth chain
+that lands in its own later session.
+
+### Commands
+
+    go build ./... && go vet ./...
+    go test -short ./...
+    GOOS=linux gosec ./...
+    aidc-scan ; gitleaks detect --no-git
+
+### Verification
+
+- Upstream's sqlite backend test suite (70 tests: sqlite/activity/
+  captures/cache/keyvalue/load/tailcat) runs green against the fork's
+  migration chain.
+- Fork extension tests (6): Stats fork fields + rollups, Activity.Get,
+  pins (pin/unpin/prune-exempt/unknown-ID), legacy fork database migration
+  (hand-built legacy schema → new chain applies, old row readable).
+- Server suite (616) green: activity listing/overlay, capture view/pin/
+  unpin lifecycle rewritten for flag semantics, record() ordering
+  (capture-before-insert — caught by the failed-request-capture test).
+- Legacy pins import: decode via legacy-shaped struct (int ID) verified by
+  construction; best-effort with warnings, never blocks startup.
+- gosec 0 ×3 GOOS (ledger: G202 re-enters at ×7 for the sqlite backend's
+  placeholder-built queries, G104 grows to ×14 for upstream's error-path
+  closes — both ledgered); semgrep clean; working-tree gitleaks clean.
+
+### Review fixes (fresh-eyes subagent — three data-loss bugs caught, all fixed)
+
+- **H1**: the prune's `DELETE ... WHERE rowid <= cutoff` would have removed
+  pinned captures sitting below the walked range and corrupted the size
+  accounting (phantom excess → runaway deletes). Now deletes exactly the
+  walked rows by ID; regression test pins a capture at the oldest rowid
+  below the cutoff.
+- **H2**: activity pruning ran unconditionally, truncating disk-backed
+  history to `metricsMaxInMemory` on first insert after upgrade. The
+  `IsInMemory()` guard is restored (upstream parity).
+- **H3**: the legacy-pins import lost pins in three ways — it wiped legacy
+  rows even when captures were memory-only (guaranteed loss on the default
+  config), deleted rows whose store write failed, and never linked
+  captures back to activity rows (invisible in the UI). Now: skipped
+  without `persistCaptures`, per-row delete only after a successful
+  import, `capture_id` back-linked, kept-row counting, import also runs on
+  the reload path.
+- M4: legacy-import test suite added (int-ID blob decode, pin+link+clear,
+  undecodable-drop, memory-only skip, API visibility); L6: video paths
+  added to the task backfill; L7: `.UTC()` on the fork Stats timestamps;
+  M5: capture reads bounded by a 10s context.
+
+### Notes
+
+- The `internal/server/usage` extraction (#1292's parser half) is now
+  unblocked and queued next: the store fields (task/route) and hint package
+  it needs are in place. Our batch-5 inline parser is behaviorally richer
+  than upstream's at #1292, so the extraction rebase folds later upstream
+  commits (#1369/#1377/#1288 already carried inline).
+- Upstream's Overview/Diagnostics SQL is ported but has no fork UI yet —
+  it arrives with the activity-graphs session.
+- Capture pruning uses `captureBuffer` (MB) for both memory and disk
+  modes; pins exempt.
+
+---
+
+## 2026-12-21 — Upstream catch-up batch 5: metric upstreams (FastFlowLM, Hipfire, 1Cat-vLLM) + audio metrics fix
+
+### What
+
+Ported the user-visible value of four upstream commits that upstream built
+inside its `internal/server/usage` package — adapted into this fork's
+`buildMetrics` parser, because the usage package itself (#1292) depends on
+the deferred sqlite-store refactor, `internal/hint`, and the capcompat
+service rework (the full extraction belongs to that hard session).
+
+- FastFlowLM (#1369): `usage.prefill_speed_tps` /
+  `usage.decoding_speed_tps` read as fallbacks in the usage block (tabbyAPI
+  and oMLX rates keep precedence; llama-server timings and vLLM metrics
+  still override). `capcompat` gains a `fastflowlmProber`
+  (`owned_by: FastFlowLM`, listing-only caps) that matches even when the
+  listing omits context length.
+- Hipfire (#1288): `timings.prefill_tok_s` / `timings.decode_tok_s`
+  override the llama-server timing reads and are overridden by vLLM
+  metrics; `timings.latency_ms` raises `durationMs`. `capcompat` gains a
+  `hipfireProber` (no context length advertised; listing-only caps).
+- 1Cat-vLLM (#1377): `usage.timings.prefill_s` / `decode_s` fill only rates
+  still unknown; prompt rate = uncached prompt tokens over prefill_s
+  (NaN/Inf guarded), generation rate = output tokens over decode_s; the
+  top-level metrics object wins when both exist.
+- Audio metrics (#1393, #1386): `hasJSONBody` content-type guard —
+  explicitly non-JSON responses (audio/wav, text/plain, images — anything
+  MIME-parseable that is not JSON) record minimal metrics at debug level
+  (with content type and path) instead of the invalid-JSON warning;
+  missing Content-Type, or one that fails MIME parsing, keeps the parse
+  attempt. (The realtime and `input_token_details` parts of #1393 belong
+  to paths this fork does not carry yet.)
+- #1399 (vLLM prefill rate): verified already-correct here — our TTFT
+  block never subtracted queue time, which upstream only started doing
+  inside the usage package.
+
+Behaviour fix found during the port: the llama-server timings reader
+clobbered `inputTokens`/`outputTokens`/rates with zeros for ANY top-level
+`timings` object, including the new foreign ones. Added a shape gate
+(prompt_n / predicted_per_second / prompt_ms present) so the block only
+applies to llama-server timings.
+
+### Why
+
+Users on FastFlowLM, Hipfire and 1Cat-vLLM get correct Activity rates and
+capability detection without waiting for the usage-package architecture;
+ComfyUI-adjacent audio endpoints stop spamming invalid-JSON warnings.
+
+### Commands
+
+    go build ./... && go vet ./...
+    go test -short ./...
+    GOOS=linux gosec ./...
+    aidc-scan
+
+### Verification
+
+- `TestServer_BuildMetrics_FastFlowLMRates` (fallback + precedence),
+  `_HipfireTimings` (override llama timings, overridden by vLLM, latency
+  floor), `_OneCatVLLMTimings` (uncached/prefill_s math, metrics wins),
+  `TestServer_RecordMetrics_NonJSONResponsesSkippedQuietly` (audio quiet,
+  untyped invalid bodies still warn),
+  `TestCapcompat_DetectHipfire` / `_DetectFastFlowLM` (listing fixtures).
+- Full `go test -short ./...` green; vet clean; gosec 0 ×3 GOOS; semgrep
+  clean; working-tree gitleaks clean.
+
+### Notes
+
+- The `internal/server/usage` extraction (#1292) + `internal/hint` +
+  activity task/route store fields remain coupled to the sqlite hard
+  session; this batch deliberately takes only the parser behaviour so the
+  later refactor starts from correct numbers.
+
+---
+
+## 2026-12-21 — Upstream catch-up batch 4: busyCheck
+
+### What
+
+Ported open upstream PR #1253 (fixes upstream issue #1252): a per-model
+`busyCheck` that keeps a model loaded while its upstream reports unfinished
+work no open HTTP request represents — the ComfyUI queued-job case.
+
+- config: `BusyCheckConfig{Endpoint, Fields, Hold}` with `Validate()`
+  (endpoint must start with `/`, ≥1 non-empty field when enabled,
+  fields/hold require endpoint, hold ≥ 0); wired into the loader
+  (`internal/config/model_config.go`, `load.go`)
+- `internal/process/busy.go` (new, upstream-faithful): poller started when
+  the process becomes ready; probes the endpoint through the process's own
+  reverse-proxy handler once a second and on kicks from finished requests;
+  `Busy()` = pending probe ∨ busy-now ∨ hold window, expressed as a single
+  atomic deadline plus a pending marker so readers never see an idle gap;
+  generation counters isolate pollers across restarts; 5 consecutive probe
+  failures fall back to idle; hold keeps the model busy N seconds after the
+  queue empties
+- `process_command.go`: busy state fields; poll starts on ready (before the
+  TTL goroutine); TTL skips while `Busy()`; `ServeHTTP` defer kicks the
+  poller (a job submission usually queues work right as its request ends)
+- `internal/router/base.go`: `busyReporter` interface + `Effects.Busy` +
+  a one-second `busyTick` on the router loop (nil channel when no model
+  configures a check, so idle configs pay nothing)
+- `internal/router/scheduler`: `Scheduler.OnBusyTick` retries the queue;
+  `evictsBusy` replaces `conflictsWithInFlight` at both call sites (request
+  admission and queue drain) — a busy model defers the swap, the tick
+  retries once it reports idle; explicit Unload is unaffected
+- docs: schema, example config, ComfyUI guide section ("Do not swap out a
+  model that is rendering"), README feature bullet with the known matrix
+  limitation (solver preference looks at in-flight only, matching upstream)
+
+### Why
+
+ComfyUI answers `POST /prompt` immediately and renders with no request
+open, so a conflicting swap stopped renders mid-job (#1252). This fork runs
+ComfyUI behind `comfyui_auto`, so the fix matters here as much as upstream.
+
+### Commands
+
+    go build ./... && go vet ./...
+    go test -short ./...
+    GOOS=linux gosec ./...
+    aidc-scan
+
+### Verification
+
+- 21 process-level tests (`TestProcessCommand_Busy*`,
+  `TestProcessCommand_ParseBusy`): poller tracking, failure release, no
+  busyCheck safety, hold semantics, no-hold drop, pending-probe coverage,
+  no-idle-gap spin (3000 transitions), stale-generation isolation, and a
+  real-hanging-upstream test driving the probe timeout through actual
+  network handlers (cleanup ordered to unblock before Close).
+- 2 scheduler tests (`TestFIFO_NoSwapWhileBusy`,
+  `TestFIFO_BusyDoesNotBlockUnrelatedSwap`): busy eviction defers and the
+  tick retries; unrelated swaps unaffected.
+- 2 config tests (`TestConfig_ModelBusyCheck[Invalid]`).
+- Full `go test -short ./...` green (26 packages); vet clean; gosec 0 on
+  linux/darwin/windows; semgrep clean; working-tree gitleaks clean
+  (`aidc-scan` gitleaks = upstream-history only, as flagged in batch 2).
+
+### Review fixes (fresh-eyes subagent, all applied)
+
+- **M1**: changelog gaps — batch-4 entries added (this entry), the stale
+  "queued for the next port block" bullet corrected (restore/busyCheck/
+  #924/disabled all landed), README bullet added.
+- **L1**: matrix solver's keepsBusy preference ignores busyCheck state —
+  documented in README and guide as a known limitation matching upstream
+  behavior; enforcement (evictsBusy) is unaffected.
+- **L2**: no test exercised the 2s probe timeout through real network I/O —
+  added `TestProcessCommand_BusyCheckProbeTimeoutWithRealUpstream` (hanging
+  upstream behind a proxying handler; cleanup unblocks before Close to
+  avoid a teardown deadlock — caught and fixed during bring-up).
+- **L3**: wall-clock `busyUntil` exposure matches the existing TTL
+  behavior; accepted as consistent.
+
+### Notes
+
+- `probeBusy` reuses `httptest.NewRecorder()` in production code (upstream
+  shipped it this way); verified safe in a non-test binary — `httptest`'s
+  init only registers its flag when `-httptest.serve=` is on argv, and
+  `testing` flags register only via `testing.Init()`.
+- gosec ledger: G118 gains its second site (busy poller goroutine),
+  ledgered with rationale.
+
+---
+
+## 2026-12-20 — Upstream catch-up batch 3: on_unload.restore, disabled models, PR triage
+
+### What
+
+Two feature ports plus one verification:
+
+**PR #1301 — `hooks.on_unload.restore`** (full port, one adaptation):
+
+- config: `HookOnUnload{Restore []string, Delay int}`; loader resolves
+  restore names via `RealModelName` (aliases allowed, blanks dropped),
+  rejects unknown names and negative delays, defaults Delay to 30 when
+  restore is set (internal/config/config.go, load.go, hooks_test.go)
+- swaputil: `ReqContextData.NoEvict`, `ErrWouldEvict`,
+  `SendError` 409 mapping
+- scheduler: `HandlerReq.NoEvict`; FIFO `loadsWithoutEviction` (join
+  in-flight swap → serve; queued work present → reject; planner evicts
+  nothing and no collision → serve; else reject) — called before `admit`,
+  so no-evict requests never queue. Adapted to this fork's `EvictionFor`
+  signature (passes `s.inFlight` — the PR predates upstream #1419).
+- base router forwards `data.NoEvict` into `HandlerReq`
+- server: `warmModel(ctx, modelID, noEvict)` extracted from the preload
+  loop (preload keeps the process-state success judgment from #1389);
+  `restore.go` restorer: debounced quiet-period timer with generation
+  counters, serialized passes, `ProcessStateChangeEvent` subscription,
+  bounded warm-ups, 409/timeout/state-based logging; wired in
+  `New`/`Shutdown` (nil-safe stop)
+- adaptation: upstream's `InferencePausedEvent` trigger and the
+  `s.pause.Paused()` guard are omitted — this fork has no pause/resume
+  (#1273, scheduled separately); `TestServer_Restore_WaitsForResume`
+  dropped accordingly
+
+**PR #738 — disabled models** (upstream PR targets the pre-refactor
+`proxy/` architecture; redesigned for internal/router + internal/process):
+
+- config: `ModelConfig.Disabled` (+ default false, schema, example)
+- process: `StateDisabled` initial state for disabled configs; `doStart`
+  refuses with "model is disabled"; after a refused start the state
+  returns to disabled instead of stopped; `ServeHTTP` answers 403
+- router: `RunningStatus` excludes disabled processes
+- server: `/v1/models` and the ollama listing exclude disabled models;
+  `modelStatus` reports `state: "disabled"` + `disabled: true`
+  (config-derived fallback, since a disabled process never appears in the
+  running snapshot); `unloadLocalModel` returns 403 (aliases included);
+  preload and restore skip disabled models with warnings
+- UI: models panel hides disabled entries behind the unlisted toggle,
+  shows a grey "disabled" tag, drops the Load/Unload button; new
+  `.model-tag--disabled` / `.status--disabled` styles
+- note: upstream's matrix "solver ignores disabled" is inherent here — a
+  disabled process never reaches a runnable state, so it never enters the
+  running set the solver plans against
+
+**PR #924 — Open WebUI unload**: verified already ported (POST
+`/models/unload`, 19 tests green) — no change.
+
+Deferred to Block 4: PR #1253 busyCheck (881 lines; per-model endpoint
+polling to hold busy upstreams, fixes upstream #1252).
+
+### Why
+
+`restore` closes the "my default model never comes back" gap with a
+never-displaces guarantee; `disabled` gives per-model kill switches
+without config surgery. Both are long-open upstream PRs whose semantics
+this fork wants regardless of upstream merge status.
+
+### Commands
+
+    go build ./... && go vet ./...
+    go test -short ./...
+    GOOS=linux gosec ./...
+    aidc-scan
+
+### Verification
+
+- 5 `TestFIFO_NoEvict_*` (start / reject-on-evict / reject-while-queued /
+  serve-ready / join-in-flight), 5 `TestConfig_Hooks*`, 7
+  `TestServer_Restore_*` (stop, debounce, failed-start, running skip,
+  bounded warm-up, superseded pass, stop-with-server),
+  `TestProcessCommand_DisabledModel` (initial state, refused start with
+  state restore, 403 serve), `TestServer_DisabledModel_Listings`
+  (/v1/models exclusion incl. alias; modelStatus flag+state),
+  `_UnloadRefused` (ID + alias, no unload call), `_PreloadSkipped`
+  (enabled preloads, disabled skipped without event),
+  `TestConfig_DisabledModel` (parse + default).
+- Full `go test -short ./...` green; vet clean; gosec clean.
+
+### Review fixes (fresh-eyes subagent, all applied)
+
+- **H1**: the 403 guard lived only in `ProcessCommand.ServeHTTP`, which on
+  the dispatch path runs *after* a successful swap — a request for a
+  disabled model would first evict loaded siblings, then fail. Fixed with a
+  gate in `baseRouter.ServeHTTP` right after `FetchContext` (aliases
+  resolved), before any swap machinery; regression test
+  `TestBaseRouter_DisabledModelRequestRefused` asserts the sibling stays
+  ready and enabled routing still works. The process-level 403 stays as
+  defense-in-depth.
+- **M2**: `TestServer_Restore_SupersededPassIsSkipped` raced event delivery
+  with a 50ms sleep — replaced with a bounded poll on the generation
+  counter; `restoreTestServer` now writes `restore.delay` under `r.mu`.
+- **M3**: `tailcatExposedModelIDs` advertised disabled models (and their
+  aliases) as requestable — skipped now.
+- **L4**: `Stop()` returned a disabled process to `StateStopped` — new
+  `idleState()` helper used by both the refused-start and Stop paths.
+- **L5**: model detail page still rendered an inert Unload button for a
+  disabled model — action dropped like the panel.
+- **L6**: every config reload seeded a spurious restore pass (the restorer
+  subscribed in `New` before the old server's teardown events). The restorer
+  is now armed in `StartPreload` — after old-server shutdown on reload —
+  with a `restoreArmed` CAS making it idempotent; documented on
+  `StartPreload`.
+
+### Notes
+
+- README refreshed in the same batch (fork relationship, port status,
+  new features, upstream-PR provenance) — the session's point 5.
+
+---
+
+## 2026-12-20 — Upstream catch-up batch 2: swaputil/server/router fixes + PR shortlist ports
+
+### What
+
+Ten upstream commits and six open upstream PRs ported, adapted where this
+fork's architecture differs.
+
+Upstream main commits:
+
+- `swaputil` (#1443, #1438, #1409): multipart rewrites reuse the file
+  part's original headers (`mw.CreatePart(fh.Header)` instead of
+  `CreateFormFile`); the urlencoded branch clears `r.Form`/`r.PostForm`
+  after rewriting so `ExtractModel` re-reads the body;
+  `extractContext`'s multipart branch defers `MultipartForm.RemoveAll()`
+  plus parsed-field clearing so spooled temp files never leak on failed
+  parses (gosec G104 suppressed, ledger updated).
+- filters (#1354): new `hasFilterableBody` guard (POST + not a websocket
+  upgrade) in both filter middlewares.
+- recorders (#1319): `swaputil.IsInformationalStatus` added; `statusRecorder`,
+  `responseBodyCopier`, `inflightResponseWriter` forward 1xx without
+  recording them; `discardResponseWriter` ignores them. This fork has no
+  `deferredUpgradeWriter` (upstream-only), so four writers were covered.
+- preload success (#1389): `success := s.local.RunningModels()[modelID] ==
+  process.StateReady` replaces the `< 400` status check.
+- matrix idle evictions (#1419): `Swapper` interface signatures now take
+  `inFlight map[string]int` (`EvictionFor`, `OnSwapStart`); `matrixSwapper`
+  caches on (target, running, inFlight); `matrix.Program.Solve` prefers
+  sets that keep busy models (`keepsBusy` tie-break before cost); FIFO
+  passes `s.inFlight` at all planner call sites; group planner updated.
+- credential stripping (#1494): `swaputil.StripAuthHeaders`;
+  `models.*.disablePassthroughAuth` and `peers.*.enablePassthroughAuth`
+  config keys; the per-model strip is applied in the outbound proxy's
+  **Rewrite** hook (converted from `NewSingleHostReverseProxy`'s Director to
+  satisfy the semgrep `reverseproxy-director` rule, explicitly copying the
+  inbound `X-Forwarded-For` chain + client IP and the `X-Forwarded-Host`,
+  `X-Forwarded-Proto` and `Forwarded` headers that Rewrite mode strips);
+  the peer path strips in `Peer.ServeHTTP` unless opted in.
+- listen URL (#1444): `listenURL()` formats `:8080` as
+  `http://localhost:8080`.
+- wol-proxy `-broadcast` (#1504): `parseBroadcast` validates an IPv4 target,
+  `sendMagicPacket` dials it instead of `net.IPv4bcast`; README updated.
+
+Open PR ports:
+
+- **#1512 `-print-config`**: `runPrintConfig` loads (validating), drops
+  macro declarations, then prints `RedactedYAML(path)`. Flag detection uses
+  `flag.Visit` so `-print-config ""` still prints. Adaptation: upstream's
+  auth-hooks pre-check (`auth.NewHooks(cfg.EffectiveAuth(), …)`) is NOT
+  carried — this fork has no auth subsystem; the `MissingAuthFile` test is
+  correspondingly skipped. The PR's redaction rewrite is fully carried:
+  redact-before-select, longest-match `navigateConfig` (dotted model IDs),
+  `idMapPaths` ID-map exemption, word-based `redactCmd`/`cmdWords` shlex
+  parsing replacing the regex `cmdSecretPatterns`, `auth` added to
+  `envSecretName`.
+- **#1463 zlib deflate**: `decompressBody` tries zlib first, falls back to
+  raw flate only when the zlib failure is `ErrHeader` and the raw decode
+  consumes the whole body; checksum errors surface as `zlib.ErrChecksum`.
+- **#1231 wall-clock prompt-rate fallback**: `buildMetrics` fills
+  `PromptPerSecond` from wall duration when no backend rate applies and
+  outputTokens == 0.
+- **#1475 abort grace**: `resolveAbortGrace` (stop timeout → larger of
+  `unloadTimeout`/5s default → parentCancelGrace for parent-cancel);
+  `doStart` takes `*atomic.Int64`; both abort sites store their timeout.
+- **#1496 preload ordering**: `StartPreload()` exported; `New` no longer
+  preloads; `startPreload` is idempotent (`preloadMu`/`preloadStarted`),
+  refuses after shutdown, and bumps `preloadWg`; `Shutdown` syncs with
+  concurrent StartPreload and waits on the WG. `finalizeReload` in
+  llama-swap.go orders old.Shutdown → oldStore.Close → new.StartPreload;
+  main calls `initialSrv.StartPreload()` after tailcat setup. Adapted to
+  this fork's `*store.Store` (upstream uses the sqlite-refactored store).
+- **#1050 `make native`** (no `ui` dependency — this fork has no npm step).
+
+### Why
+
+Upstream fixed real correctness bugs (multipart uploads corrupted toward
+pickier upstreams, urlencoded re-extract misses, 100-continue swallowing
+error statuses, reloads racing preloads onto ports the old server still
+holds) and the credential-stripping defaults close a real leak class for
+peer meshes. This fork consumes all of it with the same shape as upstream
+so future merges stay small.
+
+### Commands
+
+    go build ./... && go vet ./...
+    go test -short ./...
+    GOOS=linux gosec ./...   # 0 issues; G104 suppression ledgered
+    aidc-scan                 # semgrep/gosec clean; gitleaks = upstream-history only
+
+### Verification
+
+- 30+ new tests: `TestReplaceRequestModel_MultipartKeepsFilePartHeaders`,
+  `TestReplaceRequestModel/urlencoded…`, multipart temp-file cleanup,
+  `TestProxy_ExpectContinueKeepsUpstreamStatus` (3 recorders ×
+  expect/no-expect), `TestServer_Preload` (table), `TestFIFO_NoEvict_*` n/a
+  (next block), `TestProcessCommand_ResolveAbortGrace`,
+  `TestProcessCommand_StopWhileStartingUsesCallerTimeout`,
+  `TestProcessCommand_DisablePassthroughAuth`,
+  `TestServer_StartPreload_IdempotentAndSkipsAfterShutdown`,
+  `TestServer_NewDoesNotAutoPreload`,
+  `TestFinalizeReload_*` (incl. the subprocess slow-port reproduction of
+  #1495), 11 `TestRunPrintConfig_*`, 6 new redact-path tests, zlib decode
+  cases, wall-clock fallback.
+- Full `go test -short ./...` green (26 packages); `-run` suites above all
+  green; vet clean; gosec 0 on linux/darwin/windows.
+
+### Notes
+
+- Deferred to the next block, with reasons: #1393/#1399 (need the unported
+  `internal/server/usage` package), #1424 (needs pause/resume #1273 +
+  body-size cap #1249), PRs #1253/#1301/#924/#738 (each is a 250–900 line
+  feature; batched into Block 3).
+- gitleaks findings in `aidc-scan` are from upstream's fetched history
+  (dummy test secrets in upstream commit `0ac22ea` and one newer upstream
+  commit); `gitleaks detect --no-git` on the working tree is clean.
+
+---
+
+## 2026-12-20 — Upstream catch-up batch 1: config validation hardening + secret redaction
+
+### What
+
+Ported the config-loader validation cluster and the secret-redaction
+improvements from upstream main (commits #1358, #1425, #1447, #1454,
+#1457, #1462, #1445, #1446 and open PRs #1459, #1461, #1465), adapted to
+this fork's `internal/config` (which additionally enforces proxy/cmd
+`${PORT}` coupling — test configs adjusted accordingly).
+
+Loader rejections added (`internal/config/load.go`):
+
+- alias equal to its own model ID (upstream #1358)
+- alias that matches another model's ID (upstream #1454; `RealModelName`
+  checks IDs first, so such an alias never takes effect)
+- group member that is an alias (upstream #1447) or not a defined model
+  (upstream #1457) — both top-level `groups` and
+  `routing.router.settings.groups`
+- negative `timeouts.connect` / `timeouts.tlsHandshake` for models and
+  peers (upstream #1462): new `TimeoutsConfig.Validate()` called from the
+  model loop and `PeerConfig.UnmarshalYAML`. Go reads a negative
+  dialer/TLS-handshake timeout as an already-passed deadline, so every
+  upstream dial would fail at once; 0 keeps meaning "disabled".
+- non-string model IDs (upstream PR #1461): `macros.go` now errors with
+  "model IDs must be strings (quote numeric or boolean IDs)" instead of
+  silently dropping unquoted numeric keys like `007:`
+- unknown model in `hooks.on_startup.preload` (upstream PR #1459):
+  previously silently skipped, `-validate` still printed "config is
+  valid" (upstream issue #402)
+
+Behaviour change (`routing.scheduler.settings.fifo.priority`, upstream
+#1425): alias keys are resolved to model IDs (the FIFO scheduler looks
+priorities up by model ID, so an alias priority was silently ignored),
+and listing the same model by ID and alias is now a load error.
+
+Redaction (`internal/config/redact.go`):
+
+- `github_pat_[A-Za-z0-9_]{22,}` pattern added FIRST so an `hf_`/`sk-`
+  run inside the token body cannot split the match (upstream #1446)
+- `urlUserinfoPassword` regex scrubs `scheme://user:password@host` in any
+  scrubbed string; password runs to the last `@` before path/query/
+  fragment, matching `net/url` semantics (upstream #1445)
+- `A[KS]IA…` (ASIA temporary key IDs) and `AIza…35` (Google API keys)
+  patterns added; `scrubTokens` rewritten to collect all pattern matches
+  first and redact overlapping/touching spans as one placeholder, so a
+  credential containing another token format is redacted whole
+  (upstream PR #1465)
+
+### Why
+
+Upstream fixed real foot-guns: silent no-op aliases/priorities, configs
+that loaded but broke the group router at startup, negative timeouts
+failing every dial, typo'd preload models disappearing without a
+warning, and credentials leaking through `-print`-style config dumps.
+This fork consumes upstream config validation almost verbatim, so
+staying in sync keeps future merges small.
+
+### Commands
+
+    go build ./internal/config/
+    go test ./internal/config/ -run 'TestConfig_AliasMustNotEqualOwnModelID|
+      TestConfig_AliasConflictsWithModelID|TestConfig_GroupMemberIsNot|
+      TestConfig_Routing_FifoPriorityAlias|TestConfig_PreloadIsDefined|
+      TestConfig_NegativeTimeoutsRejected|TestConfig_RedactedYAML_RedactsURLPassword|
+      TestScrubTokens_URLPasswordEdgeCases|
+      TestConfig_RedactedYAML_RedactsGitHubFineGrainedToken|
+      TestConfig_RedactedYAML_RedactsGoogleAPIKey|TestConfig_NumericModelID'
+    go test ./internal/config/
+
+### Verification
+
+- 11 new tests (12 including the table-driven timeout subtests), all
+  ported from upstream's regression tests; each fails on the pre-fix
+  behaviour upstream describes (verified upstream-side by their CI; here
+  the new validations pass the full `internal/config` suite: 592 tests).
+- Full `go test ./internal/config/` green after the ports.
+
+### Notes
+
+- Upstream's test YAMLs use `cmd: echo gemma` + `proxy:`; this fork's
+  loader requires `${PORT}` in cmd whenever proxy uses it, so ported
+  fixtures use `cmd: serve --port ${PORT}`.
+- Docs updates shipped upstream with #1425 (fifo priority alias docs)
+  are folded into this fork's config example/KB in the README/docs pass
+  at the end of the catch-up.
+
+---
+
 ## 2026-10-16 — Playground Images: fix `escapeHtml` ReferenceError in SDAPI settings
 
 ### What

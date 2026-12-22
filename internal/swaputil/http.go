@@ -30,6 +30,10 @@ type ReqContextData struct {
 	ModelID          string
 	Streaming        bool
 	SendLoadingState bool
+	// NoEvict makes the scheduler reject the request with ErrWouldEvict
+	// instead of stopping another model or queueing behind other work. Set
+	// only by internal callers (hooks.on_unload.restore), never from a client.
+	NoEvict bool
 	// Metadata is a request-scoped key/value bag that handlers may mutate
 	// while processing. The metrics middleware copies it into ActivityLogEntry.
 	Metadata map[string]string
@@ -43,6 +47,10 @@ var (
 	ErrNoRouterFound     = fmt.Errorf("no router found for model")
 	ErrNoPeerModelFound  = fmt.Errorf("peer model not found")
 	ErrNoLocalModelFound = fmt.Errorf("local model not found")
+	ErrWouldEvict        = fmt.Errorf("loading the model would evict another model")
+	ErrInferencePaused   = fmt.Errorf("all inference is paused")
+	ErrModelPaused       = fmt.Errorf("model inference is paused")
+	ErrLocksUnreadable   = fmt.Errorf("inference locks could not be read")
 )
 
 // IsWebSocketUpgrade reports whether r contains a valid websocket protocol
@@ -182,6 +190,15 @@ func SendError(w http.ResponseWriter, r *http.Request, err error) {
 		SendResponse(w, r, http.StatusNotFound, "no local server found for requested model")
 	case errors.Is(err, ErrNoRouterFound):
 		SendResponse(w, r, http.StatusNotFound, "no router for requested model")
+	case errors.Is(err, ErrWouldEvict):
+		SendResponse(w, r, http.StatusConflict, ErrWouldEvict.Error())
+	case errors.Is(err, ErrInferencePaused):
+		SendResponse(w, r, http.StatusServiceUnavailable, ErrInferencePaused.Error())
+	case errors.Is(err, ErrModelPaused):
+		SendResponse(w, r, http.StatusServiceUnavailable, err.Error())
+	case errors.Is(err, ErrLocksUnreadable):
+		// The cause is a store error, which is not for the client.
+		SendResponse(w, r, http.StatusServiceUnavailable, ErrLocksUnreadable.Error())
 	default:
 		SendResponse(w, r, http.StatusInternalServerError, fmt.Sprintf("unspecific error: %v", err))
 	}
@@ -238,7 +255,13 @@ func FetchContext(r *http.Request, cfg config.Config) (ReqContextData, error) {
 		return ReqContextData{}, ErrNoModelInContext
 	}
 
-	if data, err := extractContext(r); err == nil && data.Model != "" {
+	data, err := extractContext(r)
+	if err != nil {
+		// Keep the read error so callers can tell a body over its size cap
+		// (*http.MaxBytesError) from a request that names no model.
+		return ReqContextData{}, fmt.Errorf("%w: %w", ErrNoModelInContext, err)
+	}
+	if data.Model != "" {
 		realName, _ := cfg.RealModelName(data.Model)
 		if realName == "" {
 			realName = data.Model
@@ -329,7 +352,7 @@ func ReplaceRequestModel(r *http.Request, model, replacement string) (*http.Requ
 		if err != nil {
 			return r, fmt.Errorf("could not read request body")
 		}
-		r.Body = io.NopCloser(bytes.NewReader(body))
+		r.Body = NewMemBody(body)
 		body, err = sjson.SetBytes(body, "model", replacement)
 		if err != nil {
 			return r, fmt.Errorf("could not rewrite model in JSON body: %w", err)
@@ -359,6 +382,11 @@ func ReplaceRequestModel(r *http.Request, model, replacement string) (*http.Requ
 		}
 		r.PostForm.Set("model", replacement)
 		replaceRequestBody(r, []byte(r.PostForm.Encode()))
+		// ParseForm leaves r.Form holding the old model and does nothing on a
+		// second call, so clear the parsed fields as the multipart case does:
+		// later handlers then read the model from the rewritten body.
+		r.Form = nil
+		r.PostForm = nil
 	default:
 		if err := r.ParseForm(); err != nil {
 			return r, fmt.Errorf("could not parse form: %w", err)
@@ -378,7 +406,7 @@ func invalidateRequestContext(r *http.Request) *http.Request {
 }
 
 func replaceRequestBody(r *http.Request, body []byte) {
-	r.Body = io.NopCloser(bytes.NewReader(body))
+	r.Body = NewMemBody(body)
 	r.Header.Del("Transfer-Encoding")
 	r.Header.Set("Content-Length", strconv.Itoa(len(body)))
 	r.ContentLength = int64(len(body))
@@ -405,7 +433,10 @@ func replaceMultipartModel(form *multipart.Form, replacement string) ([]byte, st
 
 	for key, headers := range form.File {
 		for _, fh := range headers {
-			part, err := mw.CreateFormFile(key, fh.Filename)
+			// Reuse the part's original headers: CreateFormFile would replace
+			// the client's Content-Type (e.g. image/png) with
+			// application/octet-stream, which some upstreams reject.
+			part, err := mw.CreatePart(fh.Header)
 			if err != nil {
 				return nil, "", fmt.Errorf("error recreating form file %s: %w", key, err)
 			}
@@ -564,7 +595,7 @@ func extractContext(r *http.Request) (ReqContextData, error) {
 		return ReqContextData{}, fmt.Errorf("error reading request body: %w", err)
 	}
 	defer func() {
-		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		r.Body = NewMemBody(bodyBytes)
 	}()
 
 	contentType := r.Header.Get("Content-Type")
@@ -581,8 +612,24 @@ func extractContext(r *http.Request) (ReqContextData, error) {
 	// Form parsers read from r.Body, so feed them a fresh reader over the
 	// buffered bytes. The deferred restore above will reset r.Body again
 	// after parsing.
-	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+	r.Body = NewMemBody(bodyBytes)
 	if strings.Contains(contentType, "multipart/form-data") {
+		// Uploads larger than MaxMultiPartSize are spooled to temp files.
+		// ParseMultipartForm can set MultipartForm and still fail (a URL
+		// query parse error falls through after the read), so clean up on
+		// every path: the server only removes the form of the request it
+		// created, and middlewares pass WithContext copies. The body is
+		// restored from bodyBytes, so later handlers can parse it again;
+		// clear the parsed fields so a re-parse starts fresh instead of
+		// appending duplicate values to the old ones.
+		defer func() {
+			if r.MultipartForm != nil {
+				r.MultipartForm.RemoveAll() // #nosec G104 -- best-effort temp-file cleanup in a defer; nothing actionable on failure
+				r.MultipartForm = nil
+				r.Form = nil
+				r.PostForm = nil
+			}
+		}()
 		// #nosec G120 -- parses from the already-buffered body; in-memory use is
 		// bounded to MaxMultiPartSize (32MB). See the note on the other call.
 		if err := r.ParseMultipartForm(MaxMultiPartSize); err != nil {
@@ -602,9 +649,41 @@ func extractContext(r *http.Request) (ReqContextData, error) {
 	}, nil
 }
 
+// StripAuthHeaders deletes the request headers ExtractAPIKey reads a client
+// credential from, so a proxied request does not hand the client's key to an
+// upstream.
+func StripAuthHeaders(h http.Header) {
+	h.Del("Authorization")
+	h.Del("X-Api-Key")
+}
+
+// IsInformationalStatus reports whether status is an interim 1xx code, such as
+// the 100 Continue "Expect: 100-continue" requests receive before the real
+// response. Recorders must forward it without treating it as the final status.
+func IsInformationalStatus(status int) bool {
+	return status >= 100 && status < 200
+}
+
 // extractAPIKey pulls a candidate API key from the request, preferring Basic,
 // then Bearer, then x-api-key.
 func ExtractAPIKey(r *http.Request) string {
+	key, _ := ExtractAPIKeyWithSource(r)
+	return key
+}
+
+// KeySource says where ExtractAPIKey found a request's API key.
+type KeySource int
+
+const (
+	KeySourceNone   KeySource = iota
+	KeySourceBasic            // Authorization: Basic, password field
+	KeySourceBearer           // Authorization: Bearer
+	KeySourceHeader           // x-api-key
+)
+
+// ExtractAPIKeyWithSource is ExtractAPIKey that also reports where the key
+// came from. An empty key has KeySourceNone.
+func ExtractAPIKeyWithSource(r *http.Request) (string, KeySource) {
 	var bearerKey, basicKey string
 	if auth := r.Header.Get("Authorization"); auth != "" {
 		scheme, credentials, ok := strings.Cut(auth, " ")
@@ -624,10 +703,12 @@ func ExtractAPIKey(r *http.Request) string {
 
 	switch {
 	case basicKey != "":
-		return basicKey
+		return basicKey, KeySourceBasic
 	case bearerKey != "":
-		return bearerKey
-	default:
-		return r.Header.Get("x-api-key")
+		return bearerKey, KeySourceBearer
 	}
+	if key := r.Header.Get("x-api-key"); key != "" {
+		return key, KeySourceHeader
+	}
+	return "", KeySourceNone
 }

@@ -59,6 +59,10 @@ type baseRouter struct {
 	unloadCh    chan unloadReq
 	swapDoneCh  chan scheduler.SwapDone
 	serveDoneCh chan scheduler.ServeDoneEvent
+	evictionsCh chan evictionsReq
+	// startGate, when set, is called before every swap with the target model
+	// ID: an error refuses the start and cancels the swap's waiters.
+	startGate atomic.Pointer[func(string) error]
 
 	runDone chan struct{}
 
@@ -93,6 +97,7 @@ func newBaseRouter(
 		shutdownCh:  make(chan shutdownReq),
 		unloadCh:    make(chan unloadReq),
 		swapDoneCh:  make(chan scheduler.SwapDone),
+		evictionsCh: make(chan evictionsReq),
 		serveDoneCh: make(chan scheduler.ServeDoneEvent),
 		runDone:     make(chan struct{}),
 	}
@@ -110,11 +115,40 @@ func (b *baseRouter) notifyProcessed() {
 	}
 }
 
+// busyReporter is implemented by processes that can report work an in-flight
+// request does not show, see config.BusyCheckConfig.
+type busyReporter interface {
+	Busy() bool
+}
+
+// Busy implements scheduler.Effects.
+func (b *baseRouter) Busy(modelID string) bool {
+	r, ok := b.processes[modelID].(busyReporter)
+	return ok && r.Busy()
+}
+
+// busyTick returns a channel that ticks while any model has a busy check, and
+// a nil channel, which never fires, otherwise.
+func (b *baseRouter) busyTick() (<-chan time.Time, func()) {
+	for id := range b.processes {
+		if b.config.Models[id].BusyCheck.Enabled() {
+			t := time.NewTicker(time.Second)
+			return t.C, t.Stop
+		}
+	}
+	return nil, func() {}
+}
+
 func (b *baseRouter) run() {
 	defer close(b.runDone)
 
+	tick, stopTick := b.busyTick()
+	defer stopTick()
+
 	for {
 		select {
+		case <-tick:
+			b.schedule.OnBusyTick()
 		case req := <-b.shutdownCh:
 			b.handleShutdown(req)
 			return
@@ -131,6 +165,9 @@ func (b *baseRouter) run() {
 			b.schedule.OnUnload(req.targets, req.timeout)
 			close(req.respond)
 			b.notifyProcessed()
+
+		case req := <-b.evictionsCh:
+			req.respond <- b.schedule.Evictions(req.targets)
 
 		case ev := <-b.swapDoneCh:
 			b.schedule.OnSwapDone(ev)
@@ -176,9 +213,35 @@ func (b *baseRouter) ModelState(modelID string) (process.ProcessState, bool) {
 	return p.State(), true
 }
 
+// SetStartGate installs a check that runs before every swap; a nil gate
+// removes it. Swaps are the only way the router starts a process, so a model
+// the gate returns an error for stays stopped. A swap whose gate check
+// passed before the gate started refusing is cancelled by the next Unload,
+// which joins active swaps before stopping processes.
+func (b *baseRouter) SetStartGate(gate func(modelID string) error) {
+	if gate == nil {
+		b.startGate.Store(nil)
+		return
+	}
+	b.startGate.Store(&gate)
+}
+
 // StartSwap implements scheduler.Effects, launching the swap goroutine.
 func (b *baseRouter) StartSwap(modelID string, evict []string) {
-	go b.doSwap(modelID, evict)
+	go func() {
+		if gate := b.startGate.Load(); gate != nil {
+			if err := (*gate)(modelID); err != nil {
+				// Tell the scheduler the swap failed so waiters get the error
+				// instead of waiting forever for a grant that never comes.
+				select {
+				case b.swapDoneCh <- scheduler.SwapDone{ModelID: modelID, Err: err}:
+				case <-b.shutdownCtx.Done():
+				}
+				return
+			}
+		}
+		b.doSwap(modelID, evict)
+	}()
 }
 
 // GrantError implements scheduler.Effects.
@@ -372,12 +435,12 @@ func (b *baseRouter) RunningModels() map[string]process.ProcessState {
 }
 
 // RunningStatus returns the status snapshot of every process that is not
-// stopped or shut down.
+// stopped, shut down, or disabled.
 func (b *baseRouter) RunningStatus() map[string]process.Status {
 	running := make(map[string]process.Status)
 	for id, p := range b.processes {
 		st := p.Status()
-		if st.State == process.StateStopped || st.State == process.StateShutdown {
+		if st.State == process.StateStopped || st.State == process.StateShutdown || st.State == process.StateDisabled {
 			continue
 		}
 		running[id] = st
@@ -474,6 +537,14 @@ func (b *baseRouter) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	// A disabled model must be refused before any swap machinery runs, or a
+	// single request would evict loaded models and then fail (PR #738).
+	// FetchContext resolved aliases, so this also covers disabled aliases.
+	if mc, ok := b.config.Models[data.ModelID]; ok && mc.Disabled {
+		swaputil.SendResponse(w, req, http.StatusForbidden, "model is disabled")
+		return
+	}
+
 	// Ignored websocket connections are deliberately kept outside the
 	// scheduler: they cannot start or queue a model, consume concurrency, or
 	// prevent another request from swapping the process out. A process may stop
@@ -503,6 +574,7 @@ func (b *baseRouter) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		Admit:      make(chan error, 1),
 		Respond:    make(chan scheduler.HandlerResp),
 		PositionCh: make(chan int, 1),
+		NoEvict:    data.NoEvict,
 	}
 
 	select {
@@ -617,4 +689,39 @@ func (b *baseRouter) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	resp.HandleFunc(w, req)
+}
+
+// Evictions asks the scheduler, on the run loop, what starting each target
+// would stop right now. The run loop can be busy for a long time (an unload
+// stops processes on it), so ctx bounds the wait. It returns an error once
+// the router is shutting down.
+func (b *baseRouter) Evictions(ctx context.Context, targets ...string) (map[string]Eviction, error) {
+	if b.shuttingDown.Load() {
+		return nil, fmt.Errorf("%s is shutting down", b.name)
+	}
+	req := evictionsReq{targets: targets, respond: make(chan map[string]Eviction, 1)}
+	select {
+	case b.evictionsCh <- req:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-b.runDone:
+		return nil, fmt.Errorf("%s is shutting down", b.name)
+	}
+	select {
+	case evictions := <-req.respond:
+		return evictions, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// Eviction describes what starting a target would cost: the models that
+// would be stopped, their total evict_cost, and the target's state.
+type Eviction = scheduler.Eviction
+
+// evictionsReq asks the run loop for an eviction plan. respond is buffered so
+// the run loop never blocks on a caller that has gone away.
+type evictionsReq struct {
+	targets []string
+	respond chan map[string]Eviction
 }

@@ -19,7 +19,10 @@ import { HardwarePage } from "./pages/hardware.js";
 import { SettingsPage } from "./pages/settings.js";
 import { TailcatPage } from "./pages/tailcat.js";
 import { StatsPage } from "./pages/stats.js";
+import { FleetPage } from "./pages/fleet.js";
 import { currentPath } from "./router.js";
+import { initSessionGate } from "./signinGate.js";
+import { apiFetch, onLoginRequired, renewOnActivity } from "./uiAuth.js";
 
 // /models/:id resolves the trailing segment as the model id.
 function modelIdFromRoute() {
@@ -38,6 +41,7 @@ const routes = {
   "/tailcat": TailcatPage,
   "/settings": SettingsPage,
   "/stats": StatsPage,
+  "/fleet": FleetPage,
 };
 
 // data-theme attribute effect (App.svelte $effect)
@@ -55,6 +59,10 @@ connectionState.subscribe(updateTitle);
 appTitle.subscribe(updateTitle);
 
 function boot() {
+  initSessionGate(startApp);
+}
+
+function startApp() {
   const app = document.getElementById("app");
 
   const shell = document.createElement("div");
@@ -86,6 +94,7 @@ function boot() {
   initScreenWidth();
   initSystemThemeListener();
   enableAPIEvents(true);
+  renewOnActivity();
   fetchVersionInfo().catch((err) => console.error(err));
 }
 

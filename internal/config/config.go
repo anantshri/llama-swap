@@ -11,6 +11,8 @@ import (
 
 const DEFAULT_GROUP_ID = "(default)"
 const DEFAULT_UNLOAD_TIMEOUT = 10
+const DEFAULT_MAX_REQUEST_BODY_MB = 250
+const DEFAULT_TOOL_STATS_MAX_ROWS = 10000
 const (
 	LogToStdoutProxy    = "proxy"
 	LogToStdoutUpstream = "upstream"
@@ -136,6 +138,7 @@ func (c *GroupConfig) UnmarshalYAML(unmarshal func(interface{}) error) error {
 
 type HooksConfig struct {
 	OnStartup HookOnStartup `yaml:"on_startup"`
+	OnUnload  HookOnUnload  `yaml:"on_unload"`
 }
 
 type HookOnStartup struct {
@@ -143,12 +146,42 @@ type HookOnStartup struct {
 	Profile string   `yaml:"profile"`
 }
 
+// HookOnUnload reloads default models after another model stops.
+type HookOnUnload struct {
+	// Restore lists models to load again, in order, once no model has stopped
+	// for Delay seconds. A model is only loaded when that evicts nothing, so a
+	// model someone asked for is never displaced.
+	Restore []string `yaml:"restore"`
+	// Delay is the quiet period in seconds after the last model stop before
+	// restoring. Default 30.
+	Delay int `yaml:"delay"`
+}
+
 type Store struct {
+	// Path is the SQLite database file for activity logs.
 	Path string `yaml:"path"`
+	// PersistCaptures keeps request/response captures in a second SQLite
+	// file next to Path; see CapturesPath. When false, captures are kept
+	// in memory only.
+	PersistCaptures bool `yaml:"persistCaptures"`
+}
+
+// CapturesPath returns the captures database file for this store, or "" when
+// captures are not persisted. It is derived from Path so the two files always
+// travel together: /path/to/metrics.db stores captures in
+// /path/to/metrics_captures.db.
+func (s *Store) CapturesPath() string {
+	if s == nil || !s.PersistCaptures || strings.TrimSpace(s.Path) == "" {
+		return ""
+	}
+	return strings.TrimSpace(s.Path) + "_captures"
 }
 
 type UIConfig struct {
 	Activity UIActivityConfig `yaml:"activity" json:"activity"`
+	// Session configures the browser sign-in session (upstream #1506).
+	// json:"-" keeps the secret out of anything JSON'd to the UI.
+	Session UISessionConfig `yaml:"session" json:"-"`
 }
 
 type UIActivityConfig struct {
@@ -200,6 +233,15 @@ type Config struct {
 	// once across all models. 0 (default) means no limit. See issue #1086.
 	GlobalConcurrencyLimit int `yaml:"globalConcurrencyLimit"`
 
+	// MaxRequestBodyMB caps the size, in megabytes, of request bodies on
+	// model-dispatched POSTs. Larger requests get HTTP 413.
+	MaxRequestBodyMB int `yaml:"maxRequestBodyMB"`
+
+	// ToolStatsMaxRows caps how many tool call observation rows (issue #30)
+	// the store keeps. Retention is independent of metricsMaxInMemory: tool
+	// rows are pruned at insert time once the cap is reached.
+	ToolStatsMaxRows int `yaml:"toolStatsMaxRows"`
+
 	// routing is the canonical source for swap/scheduling configuration.
 	// New code must read Routing, never the backwards-compat fields below.
 	Routing RoutingConfig `yaml:"routing"`
@@ -216,6 +258,10 @@ type Config struct {
 	// map aliases to actual model IDs
 	aliases map[string]string
 
+	// peerModels indexes literal and discovered peer models. It is shared by
+	// copies of this Config so catalog updates reach every holder.
+	peerModels *peerModels
+
 	// automatic port assignments
 	StartPort int `yaml:"startPort"`
 
@@ -230,6 +276,14 @@ type Config struct {
 
 	// support API keys, see issue #433, #50, #251
 	RequiredAPIKeys []string `yaml:"apiKeys"`
+
+	// Auth is the ordered chain of auth hooks; nil when not configured. It
+	// cannot be combined with RequiredAPIKeys. See EffectiveAuth.
+	Auth []AuthHook `yaml:"auth"`
+
+	// Grants adds grants to requests the auth chain allowed, by what is
+	// true of them. Every hook runs; each match adds its grants.
+	Grants []GrantHook `yaml:"grants,omitempty"`
 
 	// support remote peers, see issue #433, #296
 	Peers PeerDictionaryConfig `yaml:"peers"`
@@ -261,6 +315,25 @@ func (c Config) TailcatEnabled() bool {
 	return c.tailcatEnabled
 }
 
+// MaxRequestBodyBytes returns MaxRequestBodyMB in bytes. Configs not built by
+// LoadConfigFromReader leave MaxRequestBodyMB at 0 and get the default.
+func (c Config) MaxRequestBodyBytes() int64 {
+	mb := c.MaxRequestBodyMB
+	if mb <= 0 {
+		mb = DEFAULT_MAX_REQUEST_BODY_MB
+	}
+	return int64(mb) << 20
+}
+
+// ToolStatsMaxRowsOrDefault returns ToolStatsMaxRows, applying the default
+// for configs not built by LoadConfigFromReader.
+func (c Config) ToolStatsMaxRowsOrDefault() int {
+	if c.ToolStatsMaxRows <= 0 {
+		return DEFAULT_TOOL_STATS_MAX_ROWS
+	}
+	return c.ToolStatsMaxRows
+}
+
 // RoutingConfig is the canonical, normalized routing/scheduling configuration.
 type RoutingConfig struct {
 	Scheduler SchedulerConfig `yaml:"scheduler"`
@@ -286,8 +359,9 @@ type RouterConfig struct {
 }
 
 type RouterSettings struct {
-	Groups map[string]GroupConfig `yaml:"groups"`
-	Matrix *MatrixConfig          `yaml:"matrix"`
+	Groups   map[string]GroupConfig `yaml:"groups"`
+	Matrix   *MatrixConfig          `yaml:"matrix"`
+	Capacity *CapacityConfig        `yaml:"capacity"`
 }
 
 func (c *Config) RealModelName(search string) (string, bool) {
@@ -315,6 +389,9 @@ func (c *Config) ResolveBaseModel(search string) (string, bool) {
 		return realName, true
 	}
 	if _, _, found := c.ResolvePeerModel(search); found {
+		return search, true
+	}
+	if _, _, found := c.DiscoveryPeerFor(search); found {
 		return search, true
 	}
 	return "", false

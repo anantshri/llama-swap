@@ -11,12 +11,16 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/mostlygeek/llama-swap/internal/auth"
+	"github.com/mostlygeek/llama-swap/internal/auth/grant"
 	"github.com/mostlygeek/llama-swap/internal/capcompat"
 	"github.com/mostlygeek/llama-swap/internal/chain"
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/docagent"
 	"github.com/mostlygeek/llama-swap/internal/event"
+	"github.com/mostlygeek/llama-swap/internal/hint"
 	"github.com/mostlygeek/llama-swap/internal/hw"
+	"github.com/mostlygeek/llama-swap/internal/lock"
 	"github.com/mostlygeek/llama-swap/internal/logmon"
 	"github.com/mostlygeek/llama-swap/internal/mcptools"
 	"github.com/mostlygeek/llama-swap/internal/ollama"
@@ -34,10 +38,10 @@ type Server struct {
 
 	logs *logmon.Group
 
-	perf     *perf.Monitor
+	perf     perfSource
 	inflight *inflightTracker
 	metrics  *metricsMonitor
-	store    *store.Store
+	store    store.Store
 	build    BuildInfo
 	hardware *hw.HardwareSnapshot
 
@@ -47,6 +51,15 @@ type Server struct {
 	// across the Server instances a hot config reload creates. A nil value
 	// disables the endpoint; Docs methods are nil-receiver safe.
 	reference *docagent.Docs
+
+	// authHooks is the auth chain built from cfg.EffectiveAuth(). New builds
+	// it before anything else so a hook that fails to build leaves no side
+	// effects behind.
+	authHooks []auth.Hook
+	// grantHooks is built from cfg.Grants alongside authHooks.
+	grantHooks []auth.GrantHook
+	// uiSessions is the UI's browser session, from ui.session.
+	uiSessions *uiSessions
 
 	// capcompat holds model capabilities discovered from upstream servers.
 	// It is refreshed when a model becomes ready and read by /v1/models, so
@@ -59,6 +72,21 @@ type Server struct {
 	// would otherwise leave the retired Server probing alongside the new one.
 	capcompatCancel context.CancelFunc
 
+	// restore reloads hooks.on_unload.restore models after other models stop.
+	// nil when the hook is not configured. See restore.go.
+	// locks gates inference: pause-all or per-model locks, persisted in the
+	// store's key-value table (upstream #1521).
+	locks *lock.Locks
+
+	// fleetCache memoizes /api/fleet probe rounds for a few seconds so open
+	// dashboards share one round (issue #31).
+	fleetCache fleetCache
+
+	restore *restorer
+	// restoreArmed makes startRestore idempotent: StartPreload may be called
+	// more than once and must not stack event subscriptions.
+	restoreArmed atomic.Bool
+
 	// tools is the MCP tool surface served at /api/mcp. Providers are
 	// aggregated here rather than enumerated in the handler, so a future
 	// provider that proxies an upstream MCP endpoint plugs in without
@@ -69,7 +97,7 @@ type Server struct {
 	activeProfile string
 
 	local router.LocalRouter
-	peer  router.Router
+	peer  router.PeerRouter
 
 	mux     *http.ServeMux
 	handler http.Handler
@@ -82,9 +110,16 @@ type Server struct {
 	// the outer route chain, not here.
 	translatedDispatch http.Handler
 
+	// routeAccess maps each route pattern to the grant it needs, "" for the
+	// public ones. routes() fills it; tests read it.
+	routeAccess map[string]string
+
 	shutdownCtx    context.Context
 	shutdownFn     context.CancelFunc
 	shuttingDown   atomic.Bool
+	preloadMu      sync.Mutex
+	preloadStarted bool
+	preloadWg      sync.WaitGroup
 	tailcatAddress atomic.Pointer[string]
 }
 
@@ -189,6 +224,10 @@ var modelGetRoutes = []string{
 	"/v1/videos",
 	"/v1/videos/{video_id}",
 	"/v1/videos/{video_id}/content",
+
+	// websocket upgrade, OpenAI Realtime API style (?model=..., or the
+	// model named by the first session.update event)
+	"/v1/realtime",
 }
 
 // modelDeleteRoutes are model-dispatched DELETE endpoints. Like modelGetRoutes,
@@ -198,30 +237,66 @@ var modelDeleteRoutes = []string{
 	"/v1/videos/{video_id}",
 }
 
-// isMetricsRecordPath reports whether path is one of the model-dispatched
-// endpoints that the metrics middleware records in the activity log.
-func isMetricsRecordPath(path string) bool {
-	for _, p := range modelPostJSONRoutes {
-		if p == path {
-			return true
-		}
-	}
-	for _, p := range modelPostFormRoutes {
-		if p == path {
-			return true
-		}
-	}
-	for _, p := range modelGetRoutes {
-		if p == path {
-			return true
-		}
-	}
-	for _, p := range modelDeleteRoutes {
-		if p == path {
-			return true
-		}
-	}
-	return false
+// meteredRoutes maps every endpoint the metrics middleware records to the
+// kind of inference it performs (upstream #1292). A path is metered if and
+// only if it is listed here, so the table is both the gate and the task
+// label. Listing-only endpoints such as /v1/audio/voices, /props and
+// /sdapi/v1/loras are left out. This replaces upstream's map minus the
+// /v1/realtime websocket route, which this fork does not carry yet.
+var meteredRoutes = map[string]hint.Task{
+	"/v1/chat/completions": hint.TaskChat,
+	"/v1/responses":        hint.TaskChat,
+	"/v1/completions":      hint.TaskChat,
+	"/v1/messages":         hint.TaskChat,
+	"/completion":          hint.TaskChat,
+	"/infill":              hint.TaskChat,
+
+	"/v1/embeddings": hint.TaskEmbedding,
+
+	"/rerank":       hint.TaskRerank,
+	"/reranking":    hint.TaskRerank,
+	"/v1/rerank":    hint.TaskRerank,
+	"/v1/reranking": hint.TaskRerank,
+
+	"/v1/messages/count_tokens": hint.TaskTokenCount,
+
+	"/v1/images/generations": hint.TaskImageGeneration,
+	"/sdapi/v1/txt2img":      hint.TaskImageGeneration,
+	"/v1/images/edits":       hint.TaskImageEdit,
+	"/sdapi/v1/img2img":      hint.TaskImageEdit,
+
+	"/v1/audio/speech":         hint.TaskSpeech,
+	"/v1/audio/transcriptions": hint.TaskTranscription,
+
+	"/v1/systemone":          hint.TaskDecision,
+	"/audioapi/v1/tasks/run": hint.TaskAudio,
+
+	// fork extension: video generation endpoints (upstream PR #991-era
+	// surface, no upstream task constant exists)
+	"/v1/videos":                    hint.TaskVideo,
+	"/v1/videos/sync":               hint.TaskVideo,
+	"/v1/videos/{video_id}":         hint.TaskVideo,
+	"/v1/videos/{video_id}/content": hint.TaskVideo,
+
+	// a websocket, recorded once per session when it closes
+	"/v1/realtime": hint.TaskRealtime,
+
+	// versionless routes, see issue #728
+	"/v/chat/completions":      hint.TaskChat,
+	"/v/responses":             hint.TaskChat,
+	"/v/completions":           hint.TaskChat,
+	"/v/messages":              hint.TaskChat,
+	"/v/messages/count_tokens": hint.TaskTokenCount,
+	"/v/embeddings":            hint.TaskEmbedding,
+	"/v/rerank":                hint.TaskRerank,
+	"/v/reranking":             hint.TaskRerank,
+}
+
+// meteredTask reports the task for a metered endpoint path, and whether the
+// path is metered at all.
+func meteredTask(path string) (hint.Task, bool) {
+	task, ok := meteredRoutes[path]
+	return task, ok
 }
 
 // BuildInfo carries version metadata surfaced by GET /api/version.
@@ -231,11 +306,16 @@ type BuildInfo struct {
 	Date    string
 }
 
-func New(cfg config.Config, logs *logmon.Group, perfMon *perf.Monitor, st *store.Store, build BuildInfo, hardware *hw.HardwareSnapshot, refs *docagent.Docs) (*Server, error) {
+func New(cfg config.Config, logs *logmon.Group, perfCtl *perf.Controller, st store.Store, build BuildInfo, hardware *hw.HardwareSnapshot, refs *docagent.Docs) (*Server, error) {
 	var local router.LocalRouter
 	var err error
 
 	switch cfg.Routing.Router.Use {
+	case "capacity":
+		local, err = router.NewCapacity(cfg, logs)
+		if err != nil {
+			return nil, fmt.Errorf("creating capacity router: %w", err)
+		}
 	case "matrix":
 		local, err = router.NewMatrix(cfg, logs)
 		if err != nil {
@@ -252,6 +332,9 @@ func New(cfg config.Config, logs *logmon.Group, perfMon *perf.Monitor, st *store
 	if err != nil {
 		return nil, fmt.Errorf("creating peer router: %w", err)
 	}
+	peer.StartCatalog(st.Cache(), func(peerID string) {
+		event.Emit(swaputil.PeerCatalogChangedEvent{PeerID: peerID})
+	})
 
 	if st == nil {
 		return nil, fmt.Errorf("store is required")
@@ -261,9 +344,7 @@ func New(cfg config.Config, logs *logmon.Group, perfMon *perf.Monitor, st *store
 	s := &Server{
 		cfg:           cfg,
 		logs:          logs,
-		perf:          perfMon,
 		inflight:      newInflightTracker(),
-		metrics:       newMetricsMonitor(logs.ProxyLogs, cfg.MetricsMaxInMemory, cfg.CaptureBuffer, st),
 		store:         st,
 		build:         build,
 		hardware:      hardware,
@@ -274,8 +355,31 @@ func New(cfg config.Config, logs *logmon.Group, perfMon *perf.Monitor, st *store
 		shutdownCtx:   shutdownCtx,
 		shutdownFn:    shutdownFn,
 	}
+	authHooks, err := auth.NewHooks(cfg.EffectiveAuth(), logs.ProxyLogs)
+	if err != nil {
+		return nil, fmt.Errorf("building auth hooks: %w", err)
+	}
+	grantHooks, err := auth.NewGrantHooks(cfg.Grants)
+	if err != nil {
+		return nil, fmt.Errorf("building grant hooks: %w", err)
+	}
+
+	s.locks = lock.New(st.KeyValue())
+	local.SetStartGate(s.locks.Check)
+
 	s.capcompat = capcompat.New(st.Cache(), logs.ProxyLogs)
 	s.capcompatCancel = event.On(s.onProcessStateChange)
+	// a nil *perf.Controller must stay a nil interface
+	if perfCtl != nil {
+		s.perf = perfCtl
+	}
+	s.authHooks = authHooks
+	s.grantHooks = grantHooks
+	s.uiSessions = newUISessions(cfg.UI.Session)
+	// The metrics monitor resolves each model's detected upstream at record
+	// time, after capcompat has cached it.
+	s.metrics = newMetricsMonitor(logs.ProxyLogs, cfg.MetricsMaxInMemory, cfg.CaptureBuffer, st, s.upstreamHint)
+	s.metrics.toolStatsMaxRows = s.cfg.ToolStatsMaxRowsOrDefault()
 
 	// SysProvider is constructed here because this is where perf and hardware
 	// are in scope; wiring those in later is a change to internal/mcptools.
@@ -290,8 +394,22 @@ func New(cfg config.Config, logs *logmon.Group, perfMon *perf.Monitor, st *store
 	s.tools = tools
 
 	s.routes()
-	s.startPreload()
 	return s, nil
+}
+
+// StartPreload launches background preloading for Hooks.OnStartup.Preload so
+// configured models are warm before the first real request. Callers should
+// invoke it only once the server is ready to claim upstream ports and GPUs
+// (for example, after the previous server finishes Shutdown during a config
+// reload). Safe to call repeatedly; a no-op once Shutdown has begun.
+//
+// This also arms the hooks.on_unload.restore hook: arming here (rather than
+// in New) means a replacement server starts listening for stop events only
+// after the old server finished shutting down, so a reload's teardown does
+// not seed a spurious restore pass.
+func (s *Server) StartPreload() {
+	s.startRestore()
+	s.startPreload()
 }
 
 // localPeerHandler dispatches a model-routed request to the local or peer
@@ -306,12 +424,57 @@ func (s *Server) localPeerHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The model grant comes first: a refused client learns nothing about
+	// voices, locks or which peer would have served the request. Aliases,
+	// selectors and profiles are already applied to data.ModelID.
+	granted := data.ModelID
+	peer := !s.local.Handles(data.ModelID) && s.peer.Handles(data.ModelID)
+	if peer {
+		if peerID, peerModel, ok := s.cfg.ResolvePeerModel(data.ModelID); ok {
+			granted = config.PeerModelFQN(peerID, peerModel)
+		}
+	}
+	if !canUseModel(r, granted) {
+		s.logs.ProxyLogs.Infof("forbidden: %s %s: model %s not granted", r.Method, r.URL.Path, granted)
+		swaputil.SendResponse(w, r, http.StatusForbidden, "forbidden: model not allowed: "+granted)
+		return
+	}
+
 	if s.serveConfiguredVoices(w, r, data.ModelID) {
 		return
 	}
 
+	// Tell the metrics layer where the request went (upstream #1292). The
+	// hint context exists only when the metrics middleware created it.
+	if h := hint.From(r.Context()); h != nil {
+		if s.local.Handles(data.ModelID) {
+			h.Route = hint.RouteLocal
+		} else if s.peer.Handles(data.ModelID) {
+			h.Route = hint.RoutePeer
+			peerID := data.ModelID
+			if resolved, _, ok := s.cfg.ResolvePeerModel(data.ModelID); ok {
+				peerID = resolved
+			}
+			h.PeerID = peerID
+			// The peer's proxy host names the remote provider (api.openai.com
+			// → OpenAI and friends); local peers stay Unknown and the auto
+			// extractor reads every format it knows.
+			if peer, ok := s.cfg.Peers[peerID]; ok {
+				h.Upstream = hint.ForURL(peer.ProxyURL)
+			}
+		}
+	}
+
 	switch {
 	case s.local.Handles(data.ModelID):
+		// Locks gate local inference only (upstream #1521): a paused model
+		// behaves like a stopped one; peers, comfyui and audiocpp are not
+		// gated. The lock cannot be read -> 503 so a lock is never silently
+		// ignored.
+		if err := s.locks.Check(data.ModelID); err != nil {
+			swaputil.SendError(w, r, err)
+			return
+		}
 		s.logs.ProxyLogs.Debugf("dispatch: using local process for model: %s", data.ModelID)
 		s.local.ServeHTTP(w, r)
 	case s.peer.Handles(data.ModelID):
@@ -362,8 +525,10 @@ func stripAudioAPIPrefix(r *http.Request) {
 // global CORS middleware.
 func (s *Server) routes() {
 
-	authMW := CreateAuthMiddleware(s.cfg)
-	modelMWs := []chain.Middleware{authMW, createContentTypeMiddleware()}
+	// s.authHooks was built in New (fail-fast): tests that replace s.cfg set
+	// the field themselves before calling routes().
+	authMW := CreateAuthMiddleware(s.authHooks, s.grantHooks, s.uiSessions, s.logs.ProxyLogs)
+	modelMWs := []chain.Middleware{createContentTypeMiddleware(s.cfg.MaxRequestBodyBytes())}
 	// globalConcurrencyLimit guards the top of the inference chain; a limit of
 	// 0 (the default) means no limit, so the handler is left out of the chain
 	// entirely rather than wrapping every request in a no-op semaphore.
@@ -380,11 +545,10 @@ func (s *Server) routes() {
 		CreateMetricsMiddleware(s.metrics, s.cfg),
 	)
 	modelChain := chain.New(modelMWs...)
-	// Custom endpoints only need auth.
-	apiChain := chain.New(authMW)
-
 	mux := http.NewServeMux()
+	rt := newRouteTable(mux, authMW, s.logs.ProxyLogs)
 	dispatch := http.HandlerFunc(s.localPeerHandler)
+	s.routeAccess = rt.access
 
 	// translatedDispatch applies the request-body filters and token metrics
 	// before routing, but not auth/in-flight (the Anthropic/Ollama route chains
@@ -394,7 +558,7 @@ func (s *Server) routes() {
 	// translation handlers see the same body format the model chain does
 	// (fork extension of upstream #1194 to the translated routes).
 	s.translatedDispatch = chain.New(
-		createContentTypeMiddleware(),
+		createContentTypeMiddleware(s.cfg.MaxRequestBodyBytes()),
 		CreateFilterMiddleware(s.cfg),
 		CreateFormFilterMiddleware(s.cfg),
 		CreateMetricsMiddleware(s.metrics, s.cfg),
@@ -404,23 +568,33 @@ func (s *Server) routes() {
 	// OpenAI<->Anthropic translation (auth + in-flight only; translation and
 	// metrics happen inside the handler). Their count_tokens variants stay plain
 	// model-dispatched pass-through.
-	anthropicChain := chain.New(authMW, CreateInflightMiddleware(s.inflight, s.cfg))
+	anthropicChain := chain.New(CreateInflightMiddleware(s.inflight, s.cfg))
 	for _, path := range modelPostJSONRoutes {
 		if path == "/v1/messages" || path == "/v/messages" {
-			mux.Handle("POST "+path, anthropicChain.ThenFunc(s.handleAnthropicMessages))
+			rt.handle("POST "+path, grant.Inference, anthropicChain.ThenFunc(s.handleAnthropicMessages))
 			continue
 		}
-		mux.Handle("POST "+path, modelChain.Then(dispatch))
+		rt.handle("POST "+path, grant.Inference, modelChain.Then(dispatch))
 	}
 	for _, path := range modelPostFormRoutes {
-		mux.Handle("POST "+path, modelChain.Then(dispatch))
+		rt.handle("POST "+path, grant.Inference, modelChain.Then(dispatch))
 	}
 	for _, path := range modelGetRoutes {
-		mux.Handle("GET "+path, modelChain.Then(dispatch))
+		h := modelChain.Then(dispatch)
+		switch path {
+		case "/v1/realtime":
+			// Realtime transcription clients name the model in a
+			// session.update event rather than the URL; see realtime_defer.go.
+			h = deferRealtimeModel(h)
+		case "/props":
+			// autoload=false must not start the model; see props.go.
+			h = modelChain.ThenFunc(s.handleProps)
+		}
+		rt.handle("GET "+path, grant.Inference, h)
 	}
 
 	for _, path := range modelDeleteRoutes {
-		mux.Handle("DELETE "+path, modelChain.Then(dispatch))
+		rt.handle("DELETE "+path, grant.Inference, modelChain.Then(dispatch))
 	}
 
 	// Ollama-compatible API surface (see internal/ollama). llama-swap already
@@ -428,22 +602,22 @@ func (s *Server) routes() {
 	// gets auth + in-flight tracking; translation + metrics happen inside the
 	// handler via translatedDispatch. These paths are disjoint from the
 	// llama-swap /api/* control endpoints registered below.
-	ollamaChain := chain.New(authMW, CreateInflightMiddleware(s.inflight, s.cfg))
+	ollamaChain := chain.New(CreateInflightMiddleware(s.inflight, s.cfg))
 	registerOllama := func(method, path string, h http.HandlerFunc) {
-		mux.Handle(method+" "+path, ollamaChain.ThenFunc(h))
+		rt.handle(method+" "+path, grant.Inference, ollamaChain.ThenFunc(h))
 	}
 	ollama.Register(registerOllama, &ollamaDispatcher{s: s}, ollama.Options{SkipVersion: true})
 
 	// llama-swap API + custom endpoints.
-	mux.Handle("GET /v1/models", apiChain.ThenFunc(s.handleListModels))
-	mux.Handle("GET /models", apiChain.ThenFunc(s.handleListModels))
-	mux.Handle("GET /logs", apiChain.ThenFunc(s.handleLogs))
-	mux.Handle("GET /logs/stream", apiChain.ThenFunc(s.handleLogStream))
-	mux.Handle("GET /logs/stream/{logMonitorID...}", apiChain.ThenFunc(s.handleLogStream))
+	rt.handleFunc("GET /v1/models", grant.Inference, s.handleListModels)
+	rt.handleFunc("GET /models", grant.Inference, s.handleListModels)
+	rt.handleFunc("GET /logs", grant.Operator, s.handleLogs)
+	rt.handleFunc("GET /logs/stream", grant.Operator, s.handleLogStream)
+	rt.handleFunc("GET /logs/stream/{logMonitorID...}", grant.Operator, s.handleLogStream)
 
-	mux.HandleFunc("GET /health", handleHealth)
-	mux.HandleFunc("GET /wol-health", handleHealth)
-	mux.HandleFunc("GET /{$}", handleRootRedirect)
+	rt.publicFunc("GET /health", handleHealth)
+	rt.publicFunc("GET /wol-health", handleHealth)
+	rt.publicFunc("GET /{$}", handleRootRedirect)
 	// Ollama clients (e.g. Enchanted via OllamaKit) probe HEAD / for
 	// reachability and expect 200, like a real Ollama server. Registered
 	// explicitly so it is not answered by the GET /{$} redirect.
@@ -453,67 +627,80 @@ func (s *Server) routes() {
 
 	// Embedded UI. The hand-authored vanilla-JS SPA under ui_dist is embedded
 	// via //go:embed (see ui.go); root assets referenced by index.html and the
-	// PWA manifest are served from the FS root.
-	mux.Handle("GET /ui/", chain.New(authMW).ThenFunc(s.handleUI))
-	mux.HandleFunc("GET /favicon.ico", s.handleFavicon)
+	// PWA manifest are served from the FS root. The UI itself is public: the
+	// session probe (/api/ui/session) decides what the browser may see.
+	rt.publicFunc("GET /ui/", s.handleUI)
+	rt.publicFunc("GET /favicon.ico", s.handleFavicon)
+	rt.handleGuarded("/api/ui/session", grant.Operator, s.uiSessions.handler)
 	for _, asset := range rootUIAssets {
-		mux.HandleFunc("GET /"+asset, s.handleRootAsset)
+		rt.publicFunc("GET /"+asset, s.handleRootAsset)
 	}
 
-	// Prometheus metrics (wrapped by apiChain, matches the legacy endpoint).
-	mux.Handle("GET /metrics", apiChain.ThenFunc(s.handleMetrics))
+	// Prometheus metrics (Operator: it exposes model names and traffic).
+	rt.handleFunc("GET /metrics", grant.Operator, s.handleMetrics)
 
 	// Operations endpoints.
-	mux.Handle("GET /unload", apiChain.ThenFunc(s.handleUnload))
-	mux.Handle("GET /running", apiChain.ThenFunc(s.handleRunning))
+	rt.handleFunc("GET /unload", grant.Operator, s.handleUnload)
+	rt.handleFunc("GET /running", grant.Operator, s.handleRunning)
+	rt.handleFunc("POST /api/models/pause", grant.Operator, s.handleAPIPause)
+	rt.handleFunc("POST /api/models/pause/{model...}", grant.Operator, s.handleAPIPause)
+	rt.handleFunc("POST /api/models/resume", grant.Operator, s.handleAPIResume)
+	rt.handleFunc("POST /api/models/resume/{model...}", grant.Operator, s.handleAPIResume)
 	// llama.cpp-compatible endpoint used by Open WebUI's unload control.
-	mux.Handle("POST /models/unload", apiChain.ThenFunc(s.handleOpenWebUIUnload))
+	rt.handleFunc("POST /models/unload", grant.Operator, s.handleOpenWebUIUnload)
 
 	// Upstream passthrough. Meter only the model-dispatched endpoints that can
 	// produce token usage/timings.
-	upstreamChain := apiChain.Append(
+	upstreamChain := chain.New(
 		CreateProfileMiddleware(s),
 		CreateUpstreamInflightMiddleware(s.inflight, s.cfg),
 		CreateMetricsMiddleware(s.metrics, s.cfg),
 	)
-	mux.HandleFunc("GET /upstream", handleUpstreamRedirect)
-	mux.Handle("/upstream/{upstreamPath...}", upstreamChain.ThenFunc(s.handleUpstream))
+	rt.publicFunc("GET /upstream", handleUpstreamRedirect)
+	rt.handle("/upstream/{upstreamPath...}", grant.Upstream, upstreamChain.ThenFunc(s.handleUpstream))
 
 	// ComfyUI compatibility passthrough. This uses the fixed comfyui_auto model,
 	// whose compatibility settings are applied while loading config. A GET to
 	// /ws may not start an unloaded model.
-	mux.Handle("/comfyui", apiChain.ThenFunc(handleComfyUIRedirect))
-	mux.Handle("/comfyui/{comfyPath...}", apiChain.ThenFunc(s.handleComfyUI))
+	rt.handleFunc("/comfyui", grant.Upstream, handleComfyUIRedirect)
+	rt.handleFunc("/comfyui/{comfyPath...}", grant.Upstream, s.handleComfyUI)
 
 	// audio.cpp UI passthrough. This uses the fixed audiocpp_auto model so
 	// requests do not have to name a model.
-	mux.Handle("/audiocpp", apiChain.ThenFunc(handleAudioCppRedirect))
-	mux.Handle("/audiocpp/{audioCppPath...}", apiChain.ThenFunc(s.handleAudioCpp))
+	rt.handleFunc("/audiocpp", grant.Upstream, handleAudioCppRedirect)
+	rt.handleFunc("/audiocpp/{audioCppPath...}", grant.Upstream, s.handleAudioCpp)
 
-	// API group (API-key protected) consumed by the UI.
-	mux.Handle("POST /api/models/unload", apiChain.ThenFunc(s.handleAPIUnloadAll))
-	mux.Handle("POST /api/models/unload/{model...}", apiChain.ThenFunc(s.handleAPIUnloadModel))
-	mux.Handle("GET /api/profiles", apiChain.ThenFunc(s.handleAPIProfiles))
-	mux.Handle("PUT /api/profiles/active", apiChain.ThenFunc(s.handleAPIActiveProfile))
-	mux.Handle("POST /api/inflight/{id}/cancel", apiChain.ThenFunc(s.handleAPICancelInflight))
-	mux.Handle("GET /api/events", apiChain.ThenFunc(s.handleAPIEvents))
-	mux.Handle("GET /api/events/logs", apiChain.ThenFunc(s.handleAPILogEvents))
-	mux.Handle("GET /api/metrics/activity", apiChain.ThenFunc(s.handleAPIActivity))
-	mux.Handle("GET /api/metrics/stats", apiChain.ThenFunc(s.handleAPIActivityStats))
-	mux.Handle("GET /api/metrics/pricing", apiChain.ThenFunc(s.handleAPIMetricsPricing))
-	mux.Handle("GET /api/performance", apiChain.ThenFunc(s.handleAPIPerformance))
-	mux.Handle("GET /api/version", apiChain.ThenFunc(s.handleAPIVersion))
-	mux.Handle("GET /api/hardware", apiChain.ThenFunc(s.handleAPIHardware))
-	mux.Handle("GET /api/tailcat", apiChain.ThenFunc(s.handleAPITailcat))
-	mux.Handle("GET /api/captures/{id}", apiChain.ThenFunc(s.handleAPICapture))
-	mux.Handle("POST /api/captures/{id}/pin", apiChain.ThenFunc(s.handleAPICapturePin))
-	mux.Handle("DELETE /api/captures/{id}/pin", apiChain.ThenFunc(s.handleAPICaptureUnpin))
+	// API group (Operator grant) consumed by the UI.
+	rt.handleFunc("POST /api/models/unload", grant.Operator, s.handleAPIUnloadAll)
+	rt.handleFunc("POST /api/models/unload/{model...}", grant.Operator, s.handleAPIUnloadModel)
+	rt.handleFunc("GET /api/profiles", grant.Operator, s.handleAPIProfiles)
+	rt.handleFunc("PUT /api/profiles/active", grant.Operator, s.handleAPIActiveProfile)
+	rt.handleFunc("POST /api/inflight/{id}/cancel", grant.Operator, s.handleAPICancelInflight)
+	rt.handleFunc("GET /api/events", grant.Operator, s.handleAPIEvents)
+	rt.handleFunc("GET /api/events/logs", grant.Operator, s.handleAPILogEvents)
+	rt.handleFunc("GET /api/metrics/activity", grant.Operator, s.handleAPIActivity)
+	rt.handleFunc("GET /api/metrics/stats", grant.Operator, s.handleAPIActivityStats)
+	rt.handleFunc("GET /api/metrics/overview", grant.Operator, s.handleAPIActivityOverview)
+	rt.handleFunc("GET /api/metrics/diagnostics", grant.Operator, s.handleAPIActivityDiagnostics)
+	rt.handleFunc("GET /api/metrics/tools", grant.Operator, s.handleAPIToolStats)
+	rt.handleFunc("GET /api/metrics/pricing", grant.Operator, s.handleAPIMetricsPricing)
+	rt.handleFunc("GET /api/performance", grant.Operator, s.handleAPIPerformance)
+	rt.handleFunc("GET /api/version", grant.Operator, s.handleAPIVersion)
+	rt.handleFunc("GET /api/hardware", grant.Operator, s.handleAPIHardware)
+	rt.handleFunc("GET /api/tailcat", grant.Operator, s.handleAPITailcat)
+	rt.handleFunc("GET /api/peers", grant.Operator, s.handleAPIPeers)
+	rt.handleFunc("GET /api/fleet", grant.Operator, s.handleAPIFleet)
+	rt.handleFunc("POST /api/peers/{peer}/refresh", grant.Operator, s.handleAPIRefreshPeer)
+	rt.handleFunc("GET /api/captures/{id}", grant.Operator, s.handleAPICapture)
+	rt.handleFunc("DELETE /api/captures/{id}", grant.Operator, s.handleAPIDeleteCapture)
+	rt.handleFunc("POST /api/captures/{id}/pin", grant.Operator, s.handleAPICapturePin)
+	rt.handleFunc("DELETE /api/captures/{id}/pin", grant.Operator, s.handleAPICaptureUnpin)
 
 	// Stateless MCP server exposing llama-swap's own documentation as tools,
 	// consumed by the Playground's agentic chat and by any external MCP client.
 	// Registered without a method so non-POST reaches the handler and gets a
 	// 405 with Allow, rather than the mux's bare 404.
-	mux.Handle("/api/mcp", apiChain.ThenFunc(s.handleAPIMCP))
+	rt.handleFunc("/api/mcp", grant.Operator, s.handleAPIMCP)
 
 	s.mux = mux
 	s.handler = chain.New(CreateRequestLogMiddleware(s.logs.HttpLogs), CreateCORSMiddleware(s.cfg)).Then(mux)
@@ -542,9 +729,14 @@ func (s *Server) Shutdown(timeout time.Duration) error {
 		return nil
 	}
 	s.shutdownFn()
+	// Synchronize with any concurrent StartPreload call so preloadWg.Add(1)
+	// happens-before preloadWg.Wait() below.
+	s.preloadMu.Lock()
+	s.preloadMu.Unlock()
 	if s.capcompatCancel != nil {
 		s.capcompatCancel()
 	}
+	s.restore.stop()
 
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -573,5 +765,6 @@ func (s *Server) Shutdown(timeout time.Duration) error {
 	}
 
 	wg.Wait()
+	s.preloadWg.Wait()
 	return errors.Join(errs...)
 }

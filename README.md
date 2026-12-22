@@ -17,9 +17,10 @@ reference; issues and pull requests are welcome but may sit untouched.
   diverged drastically — the full list is below.
 - **Going forward, upstream changes are adopted by cherry-picking** selected commits
   and adapting them. The fork does not track or merge upstream main. As of
-  2026-10-13 every portable upstream commit since the baseline is landed
-  (only kubeswap and upstream's changelog/release tooling are intentionally
-  not carried; tailcat was pulled in on 2026-10-13).
+  **2026-12-20** every upstream commit from the baseline through upstream
+  `v285`-era main (December 2026) is either ported here or listed below under
+  *intentionally not carried* — big subsystems have their own port sessions
+  scheduled (see the changelog for the batch-by-batch record).
 - The upstream README is preserved at [README.original.md](README.original.md).
   Everything not listed below — installation channels (Docker, Homebrew, MacPorts,
   WinGet, release binaries), the full configuration reference, nginx reverse-proxy
@@ -30,6 +31,26 @@ reference; issues and pull requests are welcome but may sit untouched.
   the CUDA 12 image, two-image CUDA 12/13 layout, untagged-commit vllm-wrapper
   build fix) so future merges stay small, but this fork does not build or publish
   images — use upstream's ghcr.io.
+
+### Intentionally not carried from upstream
+
+- **`cmd/kubeswap`** (Kubernetes backend + Helm chart) — not needed for this
+  fork's single-host use.
+- **Upstream auth subsystem** (`internal/auth`: auth chain hooks, authFile,
+  API-key sign-in UI, grants, session expiry) — this fork keeps the simpler
+  Basic/x-api-key gate in `internal/server/auth.go`; porting the full chain
+  is scheduled as its own session.
+- **Perf-monitor rewrite to pluggable monitors** (`internal/perf` #1382) and
+  the **sqlite store refactor** (`internal/store/sqlite` #1122/#1294) — both
+  are queued for dedicated sessions; this fork carries its own equivalents
+  (sysfs GPU provider, sqlite-backed activity store).
+- **`internal/server/usage` package** (pluggable usage-metric extraction,
+  #1292) — the architecture stays queued with the sqlite session; the
+  per-upstream metric *reading* it would provide (hipfire, FastFlowLM,
+  1cat-vllm) is already carried inline in `buildMetrics` (batch 5).
+- Upstream's changelog/release automation, `cmd/svg-generator`, `evals/`,
+  and the docs-agent fine-tuning pipeline (this fork ships its own docs
+  agent UI/backend).
 
 ## What this fork changes
 
@@ -74,11 +95,24 @@ reference; issues and pull requests are welcome but may sit untouched.
 
 ### Activity & metrics storage
 
-- sqlite-backed activity store: paginated activity log, request/response captures
-  with a **Parts view** (per-message token/word/CJK-aware estimates) and a split
-  **Chat view for responses** — separate collapsible reasoning and content blocks
-  with their own counts, for both streamed and buffered chat completions;
-  pinnable captures, client-source (IP/forwarded-header) tracking
+- **Ported to upstream's store architecture** (upstream #1122/#1294, adapted
+  to this fork): `internal/store` is now a contracts package with repository
+  interfaces; the concrete backend lives in `internal/store/sqlite` with a
+  managed migration chain. Fork extensions carried across: pinned captures
+  (now flag-based, in the captures database, and exempt from size pruning),
+  the Stats page rollups (per-model totals, averaged speeds, time range),
+  and single-row activity Get.
+- **Captures persist on disk** (`store.persistCaptures: true`, upstream
+  #1294): request/response captures move from a RAM cache to a second
+  SQLite file (`<path>_captures`) with size-bounded pruning; pinned captures
+  are never pruned. Legacy pins from the pre-port store are imported
+  automatically on first startup. Each activity row records its capture's
+  ID (`capture_id`), plus `task` (chat/embedding/rerank/speech/... derived
+  from the endpoint) and `route`/`peer_id` (upstream #1292's hint plumbing).
+- Activity captures with a **Parts view** (per-message token/word/CJK-aware
+  estimates) and a split **Chat view for responses** — separate collapsible
+  reasoning and content blocks with their own counts, for both streamed and
+  buffered chat completions; client-source (IP/forwarded-header) tracking
 - Server-side aggregate stats, sortable stats table, estimated cost with per-model
   pricing, INR currency option, compact number display
 - oMLX token-per-second usage fields recorded into activity metrics alongside
@@ -86,11 +120,17 @@ reference; issues and pull requests are welcome but may sit untouched.
 
 ### Hardware & GPU monitoring
 
+- **Pluggable monitor architecture** (upstream #1382): `performance.monitors`
+  config lists the monitors to run (`sysmon`, `nvidia-smi`, `rocm-smi`,
+  `lactd`, `mactop`, `ioreg`, `d3dkmt`, `sysfs`, `xpu-smi`, `testdata-smi`);
+  empty auto-detects by platform. Each monitor accepts `every` and
+  `disableIdlePause` overrides plus its own settings. A `Controller` runs the
+  monitors, merges readings per device, and keeps an hour of history.
 - Intel GPU detection: xpu-smi probing, PCI device-ID tables (Alchemist/Battlemage
   naming), DRM sysfs probing, macOS Metal family/version reporting
 - DGX Spark (GB10) detection with a Device row (system vendor/model/family) on the
   Hardware page
-- **sysfs GPU stats provider** (`internal/perf/monitor_sysfs.go`): reads hwmon and
+- **sysfs GPU monitor** (`internal/perf/monitor/sysfs_linux.go`): reads hwmon and
   DRM fdinfo directly, so hosts without `nvidia-smi`/`rocm-smi`/LACT (Intel `xe`/
   `i915`, and others) still get GPU telemetry in `/metrics` and the UI. Sensor reads
   are throttled and skipped while idle so runtime-suspended cards stay asleep;
@@ -113,6 +153,41 @@ reference; issues and pull requests are welcome but may sit untouched.
 
 ### Proxy & configuration features
 
+- **`busyCheck`** (upstream PR #1253): keep a model loaded while its upstream
+  reports unfinished work that no open HTTP request represents — a queued
+  ComfyUI job, for example. Polls a JSON endpoint once a second and right
+  after every proxied request; while busy, swaps queue instead of evicting
+  and the TTL holds off; `hold` seconds grace lets clients fetch results.
+  Unloading from the API/UI still stops the model; a dead endpoint releases
+  it after a few failed polls. Known limitation: the matrix solver's
+  preference for sets that keep busy models looks at in-flight requests
+  only, not busyCheck — such swaps may wait one extra retry tick.
+- **`hooks.on_unload.restore`** — reload a default model after another model
+  stops (unload, ttl, eviction, crash), after a quiet period (default 30s),
+  and only when that loads without evicting anything, so a model someone
+  requested is never displaced (upstream PR #1301)
+- **Disabled models** — `disabled: true` takes a model out of rotation:
+  requests (including aliases) get 403, it is excluded from `/v1/models`,
+  preload and restore, the UI greys it out; `/api` status keeps it visible
+  with a `disabled` flag (upstream PR #738, redesigned for this fork)
+- **`-print-config`** — print the resolved config (macros expanded, ports
+  filled in, secrets redacted) for the whole file or a dotted path such as
+  `models.qwen2.5.cmd`; covers `-validate` (upstream PR #1512)
+- **Credential stripping on outbound proxying** — `disablePassthroughAuth`
+  per model removes client `Authorization`/`x-api-key` before proxying;
+  peer forwarding is opt-in via `enablePassthroughAuth` (upstream #1494)
+- **Config validation hardening** — self/shadowing aliases, group members
+  that are aliases or undefined, negative timeouts, non-string model IDs,
+  unknown preload names, duplicate fifo priorities all fail the load; fifo
+  priority keys resolve aliases (upstream #1358 #1425 #1447 #1454 #1457
+  #1462, PRs #1459 #1461)
+- **Config secret redaction** — URL userinfo passwords, `github_pat_`,
+  Google `AIza`, AWS `ASIA` key IDs are scrubbed from `-print-config`-style
+  output; word-based cmd redaction keeps `--tokenizer-path` readable while
+  hiding `--token`-style flags (upstream #1445 #1446, PRs #1465 #1512)
+- **Matrix eviction prefers idle models** — the solver keeps sets that
+  retain every model still serving a request before minimizing eviction
+  cost (upstream #1419)
 - `globalConcurrencyLimit` — cap concurrent inference requests across all models
 - Automatic capability discovery (`capcompat`): asks the upstream what it supports
   when a model becomes ready, caches it, advertises it via `/v1/models`; a
@@ -136,6 +211,22 @@ reference; issues and pull requests are welcome but may sit untouched.
 - `capabilities.voices` override — `GET /v1/audio/voices?model={id}` answered
   from config without starting the model
 - Configurable CORS controls; forwarded-header client tracking in activity records
+
+### Reliability & correctness fixes (from upstream)
+
+- `Expect: 100-continue` requests no longer mask upstream error statuses
+  (1xx interim responses forwarded, not recorded — upstream #1319)
+- Multipart model rewrites keep file part headers; urlencoded rewrites
+  re-parse; multipart temp files never leak (upstream #1443 #1438 #1409)
+- Preload success judged by process state (a 404 on `/` no longer fails a
+  preload — upstream #1389); config reload shuts the old server down before
+  preloading the new one (upstream PR #1496); aborted starts honor
+  stop/unload timeouts (upstream PR #1475)
+- zlib-wrapped `deflate` metric responses decode correctly (upstream PR
+  #1463); embedding/rerank requests report a wall-clock prompt rate
+  (upstream PR #1231)
+- wol-proxy gained `-broadcast` for multi-homed hosts (upstream #1504);
+  `make native` builds for the current host (upstream PR #1050)
 
 ### Documentation & tooling
 
@@ -198,7 +289,8 @@ make clean all
 ```
 
 Useful targets: `make test-dev` (go test + staticcheck), `make test-all`
-(adds `-race` and long-running concurrency tests), `make gosec` (security scan).
+(adds `-race` and long-running concurrency tests), `make gosec` (security scan),
+`make native` (build for the current host).
 
 ## Configuration
 

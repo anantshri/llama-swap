@@ -349,11 +349,65 @@ export async function getTailcatStatus() {
   return await response.json();
 }
 
+// getFleet fetches the aggregated peer fleet status (issue #31). The
+// backend probes the peers server-side and caches rounds for a few seconds.
+export async function getFleet() {
+  const response = await fetch("/api/fleet");
+  if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+  return await response.json();
+}
+
+// getToolStats fetches the aggregated tool call statistics (issue #30).
+// params: { model, limit, after, before }.
+export async function getToolStats(params = {}) {
+  const query = new URLSearchParams();
+  if (params.model) query.set("model", params.model);
+  if (params.limit) query.set("limit", String(params.limit));
+  if (params.after) query.set("after", params.after);
+  if (params.before) query.set("before", params.before);
+  const url = query.size > 0 ? `/api/metrics/tools?${query}` : "/api/metrics/tools";
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+  return await response.json();
+}
+
+// deleteCapture removes the capture recorded on an activity row (#1431).
+// Fork note: like the other /api/captures routes, {id} is the activity row ID.
+export async function deleteCapture(id) {
+  const response = await fetch(`/api/captures/${id}`, { method: "DELETE" });
+  if (!response.ok && response.status !== 404) {
+    throw new Error(`Failed to delete capture: ${response.status}`);
+  }
+  // 404 is tolerated: the capture may have been pruned already.
+}
+
 export async function getActivityStats(model) {
   const query = new URLSearchParams();
   if (model) query.set("model", model);
   const url = query.size > 0 ? `/api/metrics/stats?${query}` : "/api/metrics/stats";
   const response = await fetch(url);
+  if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+  return await response.json();
+}
+
+// getActivityOverview/getActivityDiagnostics feed the Activity graphs
+// (#1435). params: { window: "1h"|"12h"|"24h"|"7d"|"30d", models: [id...] }.
+function graphQuery(params) {
+  const query = new URLSearchParams();
+  if (params.window) query.set("window", params.window);
+  for (const m of params.models ?? []) query.append("model", m);
+  const url = query.size > 0 ? `?${query}` : "";
+  return url;
+}
+
+export async function getActivityOverview(params = {}) {
+  const response = await fetch(`/api/metrics/overview${graphQuery(params)}`);
+  if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+  return await response.json();
+}
+
+export async function getActivityDiagnostics(params = {}) {
+  const response = await fetch(`/api/metrics/diagnostics${graphQuery(params)}`);
   if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
   return await response.json();
 }
