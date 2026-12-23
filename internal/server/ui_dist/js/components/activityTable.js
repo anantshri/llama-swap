@@ -2,7 +2,7 @@
 // in-flight requests section, capture viewer, and markdown export.
 // Ported from components/ActivityTable.svelte (tanstack-table replaced by
 // plain DOM: sorting forwards to the caller, column order/visibility persist).
-import { el, cleanupAll, escapeHtml } from "../dom.js";
+import { el, cleanupAll, escapeHtml, on } from "../dom.js";
 import { persistent } from "../store.js";
 import {
   getActivity,
@@ -189,6 +189,8 @@ export function ActivityTable(options = {}) {
   const defaultVisible = columns.filter((c) => c.defaultVisible).map((c) => c.key);
 
   const visibleColumns = persistent(`${storagePrefix}-columns`, defaultVisible);
+  // Guard against a corrupted (non-array) persisted value breaking renders.
+  if (!Array.isArray(visibleColumns.get())) visibleColumns.set(defaultVisible);
   const pageSizeStore = persistent(`${storagePrefix}-page-size`, 25);
   const inflightOpenStore = persistent(`${storagePrefix}-inflight-open`, false);
   const filterOpenStore = persistent(`${storagePrefix}-filter-open`, false);
@@ -558,19 +560,21 @@ export function ActivityTable(options = {}) {
     menuOpen = !menuOpen;
     renderMenu();
   });
-  document.addEventListener("click", (e) => {
-    if (!menuOpen) return;
-    if (!menuPop.contains(e.target) && e.target !== menuBtn && !menuBtn.contains(e.target)) {
-      menuOpen = false;
-      renderMenu();
-    }
-  });
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && menuOpen) {
-      menuOpen = false;
-      renderMenu();
-    }
-  });
+  const offMenu = [
+    on(document, "click", (e) => {
+      if (!menuOpen) return;
+      if (!menuPop.contains(e.target) && e.target !== menuBtn && !menuBtn.contains(e.target)) {
+        menuOpen = false;
+        renderMenu();
+      }
+    }),
+    on(document, "keydown", (e) => {
+      if (e.key === "Escape" && menuOpen) {
+        menuOpen = false;
+        renderMenu();
+      }
+    }),
+  ];
 
   if (filterBtn) {
     filterBtn.addEventListener("click", () => {
@@ -630,6 +634,7 @@ export function ActivityTable(options = {}) {
         raf = 0;
       }
     }),
+    ...offMenu,
   ];
 
   renderHead();

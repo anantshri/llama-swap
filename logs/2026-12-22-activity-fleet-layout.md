@@ -70,3 +70,22 @@
 - Playwright harness lives in /tmp/opencode (shoot.py, crops.py,
   verify30d.py) — route-mocks the API so no repo files are touched;
   reusable for future layout checks.
+
+## Round 3 — two-column graphs grid (same day)
+
+User: /activity has too many graphs, most on their own row. Screenshot
+confirmed ~10 stacked full-width sections. Fix: renderOverview/
+renderDiagnostics return named sections; render() composes `.ag-grid`
+(responsive `minmax(30rem, 1fr)`): Requests|Tokens,
+Latency|heatmap, Model share|ratios, Prompt|Routes+Tasks, per-model
+wide — 5 rows instead of ~10. timelineSVG viewBox 1200→600 so ticks
+render ~18px at half width; svg max-width 48rem in 1-col. Selftest
+asserts 9 cells + wide per-model cell.
+
+**Stale-server incident:** the first verification of this round ran
+against a llama-swap process from the previous round still holding
+port 8081 (later starts failed to bind; pid file pointed at a dead
+process) — the served JS had none of the round's changes. Caught by
+`curl the served file | grep` the new class before trusting
+screenshots. Lesson baked into the loop: kill by name (pkill -f),
+rebuild, start, curl-verify the marker, then test.

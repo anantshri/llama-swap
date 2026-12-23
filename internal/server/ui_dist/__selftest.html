@@ -1224,6 +1224,11 @@
         {
           const realFetch = window.fetch;
           const seen = [];
+          // Hermetic start: these tests read/write the production
+          // activity-graph-* keys; a stale or mid-test-crashed state must not
+          // cascade into false failures.
+          localStorage.removeItem("activity-graph-window");
+          localStorage.removeItem("activity-graph-hidden");
           window.fetch = function (url) {
             const u = String(url);
             if (u.includes("/api/metrics/overview")) {
@@ -1236,8 +1241,17 @@
             }
             if (u.includes("/api/metrics/diagnostics")) {
               return Promise.resolve(new Response(JSON.stringify({
-                window: "7d", bucket_seconds: 3600, buckets: [],
-                prompt_sizes: [], routes: [], tasks: [], models: [], recorded_models: [],
+                window: "7d", bucket_seconds: 3600,
+                buckets: [{
+                  start: 1,
+                  cache: { numerator: 1, denominator: 2 }, draft: { numerator: 1, denominator: 2 }, reasoning: { numerator: 1, denominator: 2 },
+                  latency: { p50_ms: 100, p95_ms: 200, samples: 5 },
+                }],
+                prompt_sizes: [{ min_tokens: 0, prefill: { p10: 1, p50: 2, p90: 3, samples: 4 }, decode: { p10: 1, p50: 2, p90: 3, samples: 4 } }],
+                routes: [{ label: "local", requests: 2, errors: {} }],
+                tasks: [{ label: "chat", requests: 2, errors: {} }],
+                models: [{ model: "m", cache: { numerator: 1, denominator: 2 }, draft: { numerator: 0, denominator: 2 }, reasoning: { numerator: 0, denominator: 2 }, latency: { p50_ms: 10, p95_ms: 20, samples: 3 } }],
+                recorded_models: [],
               }), { status: 200 }));
             }
             return realFetch.apply(this, arguments);
@@ -1250,6 +1264,32 @@
             }
           };
           await settle(() => graphs.el.querySelector(".ag-svg"));
+          await atest("sections compose into the two-column grid", () => {
+            // requests, tokens, latency, heatmap, donut, ratios, prompt,
+            // routes+tasks (8 normal cells + 1 wide) = 9; per-model spans
+            // both columns
+            expect(graphs.el.querySelectorAll(".ag-cell").length).toBe(9);
+            expect(graphs.el.querySelector(".ag-cell--wide .ag-model-cards")).toBeTruthy();
+          });
+          await atest("graph menu hides and restores sections (persisted)", async () => {
+            const btn = graphs.el.querySelector("[data-sections-toggle]");
+            btn.click();
+            const pop = graphs.el.querySelector("[data-sections-pop]");
+            expect(pop.style.display).toBe("");
+            try {
+              pop.querySelector('[data-graph-section="tokens"]').click(); // uncheck
+              await settle(() => graphs.el.querySelectorAll(".ag-cell").length === 8);
+              expect(graphs.el.querySelectorAll(".ag-cell").length).toBe(8);
+              expect(graphs.el.querySelector(".ag-cell").textContent).notToContain("Tokens (input + output)");
+              pop.querySelector('[data-graph-section="tokens"]').click(); // re-check
+              await settle(() => graphs.el.querySelectorAll(".ag-cell").length === 9);
+              expect(graphs.el.querySelectorAll(".ag-cell").length).toBe(9);
+            } finally {
+              // A mid-test failure must not leave "tokens" hidden in
+              // localStorage and cascade into later runs.
+              localStorage.removeItem("activity-graph-hidden");
+            }
+          });
           await atest("window switcher fetches the selected window (regression: update() vs set())", async () => {
             [...graphs.el.querySelectorAll(".ag-window-btn")].pop().click(); // 30D
             await settle(() => seen.some((u) => u.includes("window=30d")));

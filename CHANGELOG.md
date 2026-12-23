@@ -11,7 +11,11 @@ Long-form entries with full context live in
 ## [Unreleased]
 
 ### Added
-
+- **Per-graph show/hide on the Activity tab**: a menu on the graphs
+  card toggles each section (Requests, Tokens, Request latency,
+  Output by hour, Model share, Token ratios, Prompt sizes, Routes,
+  Tasks, Per-model diagnostics) independently; choices persist per
+  browser, and hiding everything shows a recovery hint.
 - **Fleet hardware view** (issue #31 feedback): per-peer cards show
   CPU/RAM/VRAM/GPU-util sparklines and the disk space of live llama-swap
   peers, plus which models are loaded with their process state. New
@@ -399,6 +403,13 @@ Long-form entries with full context live in
   serving peer ID.
 
 ### Fixed
+- **Menu document listeners leaked across SPA navigation**: the
+  activity table's columns menu and the graphs card's show/hide menu
+  attached `document` click/keydown handlers that were never removed
+  on destroy — one more pair leaked on every visit to /activity.
+  Handlers now use the `on()` helper and are cleaned up in
+  `destroy()`; a corrupted (non-array) persisted column/section list
+  no longer blanks the affected card.
 - **Fleet `gpu_stats` lost its history**: the legacy performance
   serializer kept one snapshot per GPU, overwriting it on every tick,
   so `gpu_stats` carried only latest-tick values. The fleet sparklines
@@ -411,6 +422,14 @@ Long-form entries with full context live in
   now the GPU temperature (averaged across GPUs that report it; a
   `temp_c` of 0 counts as unreported), rendered full-width on a 0–100°C
   scale with the current reading as its label.
+- **Activity graph sections reflow into a two-column grid**: the
+  overview/diagnostics charts stacked ten full-width rows (each short
+  section — donut, heatmap, ratios, prompt sizes, routes, tasks — on
+  its own row with blank space beside it). Sections now pair up
+  (Requests|Tokens, Latency|heatmap, Model share|Token ratios,
+  Prompt sizes|Routes+Tasks) with per-model diagnostics full-width,
+  roughly halving the page height; timeline charts render a 600-unit
+  viewBox so labels stay readable at half width.
 - **Activity window switcher was inert**: the 1H–30D buttons called
   `store.update()` with a string, but `update()` takes a function — the
   click threw a TypeError and the window never changed. Uses `set()`

@@ -5,12 +5,45 @@ High-level summaries live in [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
-## 2026-12-22 — Fleet GPU TEMP graph + gpu_stats time-series fix
+## 2026-12-23 — Activity graphs: show/hide menu
+
+**What.** The graphs card gains a sliders-icon menu (top right,
+reusing the table's columns-menu styles) that toggles each section
+independently: Requests, Tokens, Request latency, Output by hour,
+Model share, Token ratios, Prompt sizes, Routes, Tasks, Per-model
+diagnostics. Hidden keys persist per browser
+(localStorage `activity-graph-hidden`, storing *hidden* keys so future
+sections default visible); hiding everything shows a recovery hint.
+Routes and Tasks share one grid cell but toggle separately — the cell
+shows while either is on, keeping the two-column grid even.
+
+**Review findings fixed with it** (fresh-eyes pass):
+- document-level click/keydown listeners for the new menu — and the
+  same pre-existing leak in the activity table's columns menu — now go
+  through `dom.js` `on()` and are removed in `destroy()`
+  (they survived SPA navigation before, compounding per visit).
+- `activity-graph-hidden` / `activity-<prefix>-columns` persisted
+  values are sanitized to arrays (corrupt values previously threw in
+  render and blanked the card).
+- Selftest hermeticity: the graphs group resets the production
+  `activity-graph-*` localStorage keys at group start and the menu
+  test restores them in `finally`, so a mid-test failure can't cascade.
+
+**Verification.** 182/182 selftests (new: menu hides and restores
+sections; 9-cell grid composition); playwright shots of the open menu
+and a 5-hidden filtered card (sections reflow, no gaps);
+`aidc-scan` clean. Served-file markers grepped before testing
+(stale-server lesson from 12-22).
+
+---
+
 
 **What.** The first hardware graph on /fleet peer cards is now GPU
 temperature (full-width card, 0–100°C scale, current reading as
 label). Getting there uncovered a backend bug: `gpu_stats` carried no
 history at all.
+
+## 2026-12-22 — Fleet GPU TEMP graph + gpu_stats time-series fix
 
 **Root cause.** `seriesToLegacySnapshots` (internal/server/perf_legacy.go)
 keyed GPU snapshots by device ID and overwrote one struct per tick, so
@@ -46,6 +79,41 @@ TEMP leading with the current reading; `aidc-scan` clean; `go vet`
 clean (staticcheck unavailable in this container).
 
 ---
+
+## 2026-12-22 — Activity graphs: two-column grid (round 3)
+
+**Symptom.** After the tick/heatmap fixes the /activity graphs card
+still stacked ~10 full-width rows — donut, heatmap, ratios, prompt
+sizes, routes, tasks each alone with blank space beside them. User:
+"too many graphs, most have their own row, very convoluted."
+
+**Fix.**
+- `renderOverview`/`renderDiagnostics` now return named sections;
+  `render()` composes them into `.ag-grid` — a responsive
+  `repeat(auto-fit, minmax(30rem, 1fr))` grid: Requests|Tokens,
+  Request latency|heatmap, Model share|Token ratios,
+  Prompt sizes|Routes+Tasks (shared cell), per-model diagnostics
+  wide. Empty sections drop out so rows stay even.
+- `timelineSVG` viewBox 1200→600: at ~half cell width the scale is
+  ~1.14x so 16px `ag-tick` labels render ~18px (readable); svg capped
+  at 48rem in single-column layouts to avoid over-scaling.
+- Selftest: graphs group asserts 9 cells compose and per-model spans
+  wide; diagnostics mock enriched (latency/prompt/routes/tasks/models).
+
+**Process note (important).** The first verification round ran against
+a STALE server: a llama-swap process from the temp-graph round still
+held port 8081, later starts failed to bind and exited, and the pid
+file pointed at a dead process — curl served the old embedded UI, so
+the screenshot "before" was actually pre-change. Caught by grepping
+the served file for the new class. Since then every round: pkill by
+name → build → start → `curl | grep` the new marker → then test.
+
+**Verification.** Screenshots at 1440 (5 rows vs ~10) and 900
+(single column, capped widths, no over-scaled ticks); 181/181
+selftests (new grid-composition test); `aidc-scan` clean.
+
+---
+
 
 ## 2026-12-22 — /activity + /fleet layout fixes, inert window switcher
 

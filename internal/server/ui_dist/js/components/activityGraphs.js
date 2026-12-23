@@ -3,7 +3,7 @@
 // ActivityTokenHeatmap/ActivityDiagnosticGraphs Svelte components (#1435).
 // Data comes from /api/metrics/overview and /api/metrics/diagnostics; the
 // component fetches both for its window/model selection and re-renders.
-import { el, escapeHtml } from "../dom.js";
+import { el, escapeHtml, cleanupAll, on } from "../dom.js";
 import { persistent } from "../store.js";
 import { getActivityOverview, getActivityDiagnostics } from "../api.js";
 
@@ -21,6 +21,21 @@ const WINDOWS = [
   { id: "24h", label: "24H" },
   { id: "7d", label: "7D" },
   { id: "30d", label: "30D" },
+];
+
+// Toggleable graph sections (the menu on the graphs card). Routes and Tasks
+// render in one grid cell but toggle separately.
+const SECTION_DEFS = [
+  { key: "requests", label: "Requests" },
+  { key: "tokens", label: "Tokens" },
+  { key: "latency", label: "Request latency" },
+  { key: "heatmap", label: "Output by hour" },
+  { key: "donut", label: "Model share" },
+  { key: "ratios", label: "Token ratios" },
+  { key: "prompt", label: "Prompt sizes" },
+  { key: "routes", label: "Routes" },
+  { key: "tasks", label: "Tasks" },
+  { key: "models", label: "Per-model diagnostics" },
 ];
 
 // compact(n) renders large token/request counts as 1.2k / 3.4m.
@@ -67,6 +82,11 @@ function barRow(label, value, denom, color, title) {
 
 export function ActivityGraphs() {
   const window_ = persistent("activity-graph-window", "7d");
+  // Section keys that are hidden; storing hidden (not visible) so new
+  // sections show up by default.
+  const hiddenSections = persistent("activity-graph-hidden", []);
+  // Guard against a corrupted (non-array) persisted value blanking the card.
+  if (!Array.isArray(hiddenSections.get())) hiddenSections.set([]);
   const selected = new Set(); // model IDs the graphs filter on
   let overview = null;
   let diagnostics = null;
@@ -78,6 +98,12 @@ export function ActivityGraphs() {
       <div class="ag-controls">
         <div class="ag-windows" data-windows role="tablist" aria-label="Time window"></div>
         <div class="ag-models" data-models></div>
+        <div class="ag-sections" data-sections>
+          <button class="activity-icon-btn" data-sections-toggle title="Show or hide graphs">
+            <svg class="icon-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4"></path></svg>
+          </button>
+          <div class="activity-columns-menu" data-sections-pop style="display:none"></div>
+        </div>
       </div>
       <div class="ag-body" data-body>
         <div class="ag-empty">No activity in this window</div>
@@ -88,6 +114,8 @@ export function ActivityGraphs() {
   const windowsEl = root.querySelector("[data-windows]");
   const modelsEl = root.querySelector("[data-models]");
   const bodyEl = root.querySelector("[data-body]");
+  const sectionsBtn = root.querySelector("[data-sections-toggle]");
+  const sectionsPop = root.querySelector("[data-sections-pop]");
 
   function renderWindows() {
     windowsEl.innerHTML = "";
@@ -185,12 +213,14 @@ export function ActivityGraphs() {
   function timelineSVG(buckets, bucketSeconds, pick, unit, overlay) {
     if (!buckets || buckets.length === 0) return "";
     const H = 160;
+    // The viewBox is 600 wide so the chart renders ~1:1 inside a half-width
+    // grid cell (ag-grid) and 16px ag-tick labels stay readable.
     // left/bottom padding leaves room for the tick labels (ag-tick, 16px in
     // viewBox units — up to ~49 units wide for "123.4k") so they are not
     // clipped by the viewBox edge, and keeps the "0" y-tick clear of the
     // x-axis time labels.
     const PAD = { top: 10, right: 8, bottom: 26, left: 64 };
-    const W = 1200;
+    const W = 600;
     const CH = H - PAD.top - PAD.bottom;
     const CW = W - PAD.left - PAD.right;
     const max = Math.max(
@@ -319,12 +349,14 @@ export function ActivityGraphs() {
     return `<div class="ag-section ${extraClass}"><div class="ag-section-title">${title}</div>${inner}</div>`;
   }
 
+  // renderOverview/renderDiagnostics return named section HTML instead of a
+  // flat string so render() can compose them into the two-column ag-grid.
   function renderOverview() {
-    if (!overview) return "";
+    if (!overview) return null;
     const bs = overview.bucket_seconds;
     const totalReqs = overview.buckets.reduce((s, b) => s + b.requests, 0);
     const totalOut = overview.buckets.reduce((s, b) => s + b.output_tokens, 0);
-    const head = `
+    const headline = `
       <div class="ag-headline">
         <span><strong>${nf.format(totalReqs)}</strong> requests</span>
         <span><strong>${compact(totalOut)}</strong> output tokens</span>
@@ -338,11 +370,13 @@ export function ActivityGraphs() {
     const hourly = overview.hourly_tokens?.length
       ? overview.hourly_tokens
       : (bs === 3600 ? overview.buckets : null);
-    return head
-      + section("Requests", timelineSVG(overview.buckets, bs, (b) => b.requests, "requests", { mode: "cap", pick: (b) => b.http_errors, label: "errors" }))
-      + section("Tokens (input + output)", timelineSVG(overview.buckets, bs, (b) => b.input_tokens + b.output_tokens, "tokens"))
-      + section("Model share", donutSVG(overview.models, (m) => m.requests, "requests"))
-      + (hourly ? section("Output tokens by hour", heatmapSVG(hourly, bs)) : "");
+    return {
+      headline,
+      requests: section("Requests", timelineSVG(overview.buckets, bs, (b) => b.requests, "requests", { mode: "cap", pick: (b) => b.http_errors, label: "errors" })),
+      tokens: section("Tokens (input + output)", timelineSVG(overview.buckets, bs, (b) => b.input_tokens + b.output_tokens, "tokens")),
+      donut: section("Model share", donutSVG(overview.models, (m) => m.requests, "requests")),
+      heatmap: hourly ? section("Output tokens by hour", heatmapSVG(hourly, bs)) : "",
+    };
   }
 
   // ── diagnostics sections ──────────────────────────────────────────────────
@@ -366,9 +400,8 @@ export function ActivityGraphs() {
   }
 
   function renderDiagnostics() {
-    if (!diagnostics) return "";
+    if (!diagnostics) return null;
     const bs = diagnostics.bucket_seconds;
-    const parts = [];
 
     // cache/draft/reasoning ratios over time, aggregated across buckets.
     const sumNum = (pick) => diagnostics.buckets.reduce((s, b) => s + pick(b), 0);
@@ -380,16 +413,16 @@ export function ActivityGraphs() {
       barRow("Draft (speculative)", sumNum((b) => b.draft.numerator), draftDen, "#8b5cf6", "draft tokens / output tokens"),
       barRow("Reasoning", sumNum((b) => b.reasoning.numerator), reasonDen, "#f59e0b", "reasoning tokens / output tokens"),
     ].join("");
-    parts.push(section("Token ratios", `<div class="ag-bars">${ratios}</div>`));
 
     // latency over the window: p50/p95 lines per bucket with latency data.
     const lat = diagnostics.buckets.filter((b) => b.latency);
+    let latency = "";
     if (lat.length > 0) {
-      parts.push(section("Request latency", timelineSVG(
+      latency = section("Request latency", timelineSVG(
         lat.map((b) => ({ start: b.start, requests: b.latency.p50_ms })),
         bs, (b) => b.requests, "ms p50",
         { mode: "ghost", pick: (b) => (b.latency ? b.latency.p95_ms : 0), label: "ms p95" },
-      ) + `<div class="ag-dim">ms per request; the translucent bar behind each p50 bar is p95</div>`));
+      ) + `<div class="ag-dim">ms per request; the translucent bar behind each p50 bar is p95</div>`);
     }
 
     // prompt sizes with prefill/decode speeds.
@@ -398,10 +431,6 @@ export function ActivityGraphs() {
       return `<div class="ag-prompt-size"><div class="ag-prompt-range">${range} tokens</div>` +
         speedLine("Prefill", p.prefill, "tok/s") + speedLine("Decode", p.decode, "tok/s") + `</div>`;
     }).join("");
-    if (sizes) parts.push(section("Prompt size vs speed", `<div class="ag-sizes">${sizes}</div>`));
-
-    parts.push(statusGroups("Routes", diagnostics.routes));
-    parts.push(statusGroups("Tasks", diagnostics.tasks));
 
     // per-model cards.
     const cards = (diagnostics.models ?? []).map((m, i) => {
@@ -415,10 +444,63 @@ export function ActivityGraphs() {
         barRow("Reasoning", m.reasoning.numerator, m.reasoning.denominator, "#f59e0b", "reasoning tokens / output tokens") +
         `<div class="ag-model-lat">${lat}</div></div>`;
     }).join("");
-    if (cards) parts.push(section("Per-model diagnostics", `<div class="ag-model-cards">${cards}</div>`));
 
-    return parts.join("");
+    return {
+      ratios: section("Token ratios", `<div class="ag-bars">${ratios}</div>`),
+      latency,
+      prompt: sizes ? section("Prompt size vs speed", `<div class="ag-sizes">${sizes}</div>`) : "",
+      routes: statusGroups("Routes", diagnostics.routes),
+      tasks: statusGroups("Tasks", diagnostics.tasks),
+      models: cards ? section("Per-model diagnostics", `<div class="ag-model-cards">${cards}</div>`) : "",
+    };
   }
+
+  // renderSectionsMenu shows the show/hide popover; checkboxes write the
+  // hidden set and the graph body re-renders via its subscription.
+  let sectionsOpen = false;
+  function renderSectionsMenu() {
+    if (!sectionsOpen) {
+      sectionsPop.style.display = "none";
+      return;
+    }
+    const hidden = new Set(hiddenSections.get());
+    sectionsPop.innerHTML = `<div class="activity-columns-head">Graphs</div>` +
+      SECTION_DEFS.map((s) => `
+        <label class="activity-columns-item">
+          <input type="checkbox" data-graph-section="${s.key}" ${hidden.has(s.key) ? "" : "checked"} />
+          ${escapeHtml(s.label)}
+        </label>`).join("");
+    sectionsPop.style.display = "";
+    sectionsPop.querySelectorAll("[data-graph-section]").forEach((cb) =>
+      cb.addEventListener("change", () => {
+        const key = cb.getAttribute("data-graph-section");
+        const cur = hiddenSections.get();
+        if (cb.checked) hiddenSections.set(cur.filter((k) => k !== key));
+        else hiddenSections.set([...cur, key]);
+      })
+    );
+  }
+
+  sectionsBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    sectionsOpen = !sectionsOpen;
+    renderSectionsMenu();
+  });
+  const offSectionsMenu = [
+    on(document, "click", (e) => {
+      if (!sectionsOpen) return;
+      if (!sectionsPop.contains(e.target) && !sectionsBtn.contains(e.target)) {
+        sectionsOpen = false;
+        renderSectionsMenu();
+      }
+    }),
+    on(document, "keydown", (e) => {
+      if (e.key === "Escape" && sectionsOpen) {
+        sectionsOpen = false;
+        renderSectionsMenu();
+      }
+    }),
+  ];
 
   function render() {
     renderModelChips();
@@ -430,8 +512,42 @@ export function ActivityGraphs() {
       bodyEl.innerHTML = `<div class="ag-empty">No activity in this window</div>`;
       return;
     }
-    bodyEl.innerHTML = renderOverview() + renderDiagnostics();
+    const ov = renderOverview() ?? {};
+    const dg = renderDiagnostics() ?? {};
+    // Two-column layout: tall timeline charts pair with same-height
+    // neighbors instead of stacking ten full-width rows; empty sections
+    // drop out so the grid stays even. Hidden sections (graph menu) drop
+    // out too; Routes and Tasks share a cell, shown while either is on.
+    const hidden = new Set(hiddenSections.get());
+    const routesCell = [
+      hidden.has("routes") ? "" : (dg.routes ?? ""),
+      hidden.has("tasks") ? "" : (dg.tasks ?? ""),
+    ].join("");
+    const cells = [
+      ["requests", ov.requests, false],
+      ["tokens", ov.tokens, false],
+      ["latency", dg.latency, false],
+      ["heatmap", ov.heatmap, false],
+      ["donut", ov.donut, false],
+      ["ratios", dg.ratios, false],
+      ["prompt", dg.prompt, false],
+      ["routes-tasks", routesCell, false],
+      ["models", dg.models, true],
+    ].filter(([key, html]) => html && !hidden.has(key));
+    if (cells.length === 0) {
+      bodyEl.innerHTML = `<div class="ag-empty">All graphs hidden — use the graph menu to show them again.</div>`;
+      return;
+    }
+    bodyEl.innerHTML = (ov.headline ?? "") +
+      `<div class="ag-grid">` +
+      cells.map(([key, html, wide]) => `<div class="ag-cell${wide ? " ag-cell--wide" : ""}">${html}</div>`).join("") +
+      `</div>`;
   }
+
+  const subs = [
+    hiddenSections.subscribe(() => render()),
+    ...offSectionsMenu,
+  ];
 
   renderWindows();
   refresh();
@@ -439,6 +555,8 @@ export function ActivityGraphs() {
   return {
     el: root,
     refresh,
-    destroy() {},
+    destroy() {
+      cleanupAll(subs);
+    },
   };
 }
