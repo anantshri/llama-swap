@@ -28,7 +28,7 @@ To list the live markers at any time:
 grep -rn "#nosec" internal/
 ```
 
-Total: **118** suppressions across **18** rules (G103 ×23, G104 ×22, G115 ×22, G304 ×13, G204 ×9, G202 ×8, G404 ×4, G117 ×2, G118 ×2, G120 ×2, G710 ×3, G124 ×3, G401 ×1, G407 ×1, G505 ×1, G703 ×1, G705 ×1).
+Total: **120** suppressions across **18** rules (G103 ×23, G104 ×22, G115 ×22, G304 ×13, G204 ×9, G202 ×10, G404 ×4, G117 ×2, G118 ×2, G120 ×2, G710 ×3, G124 ×3, G401 ×1, G407 ×1, G505 ×1, G703 ×1, G705 ×1).
 
 ---
 
@@ -99,15 +99,20 @@ derive from request input.
 to spread load and jitter across ready processes. This is not a security or
 cryptographic context; a CSPRNG would add cost without benefit.
 
-## G202 — SQL string concatenation · 8 sites · MEDIUM
+## G202 — SQL string concatenation · 10 sites · MEDIUM
 
 **Verdict: false positive.** `internal/store/sqlite` builds its `WHERE`
 clauses with `?` placeholders and appends only whitelist-built fragments (the
-sort-column map, bucket-bounds literals). No user input reaches the SQL text;
-`TestActivity_SortColumnsCoverStoreKeys` pins the whitelist to the accepted
-sort keys. This replaces the five markers the pre-port
-`internal/store/store.go` carried. The eighth site is the prune batch
-delete (rowids collected from the walked batch).
+sort-column map, bucket-bounds literals, tier-chosen table names). No user
+input reaches the SQL text; `TestActivity_SortColumnsCoverStoreKeys` pins the
+whitelist to the accepted sort keys. This replaces the five markers the
+pre-port `internal/store/store.go` carried. One later site is the prune batch
+delete (rowids collected from the walked batch). The two fleet-history sites
+(internal/store/sqlite/fleet_history.go) pick a column projection and an
+upsert column list by the query's storage tier / sample liveness — constants
+in both cases — and bind every user-shaped value (peer id, timestamps,
+gauges) through `?` placeholders; `TestStore_FleetHistoryTiers` covers both
+tiers end to end.
 
 ## G124 — cookie attribute from computed value · 3 sites · MEDIUM
 

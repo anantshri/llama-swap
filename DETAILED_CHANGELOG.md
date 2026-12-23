@@ -5,6 +5,103 @@ High-level summaries live in [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
+## 2026-12-23 — Fleet history tiers, band charts, error/delta chips (issue #36 Tier 2)
+
+**Request.** Issue #36's survey deferred three "medium" items behind
+server-side history: (4) metrics history tiers with a range switcher,
+(5) median + min/max band charts, (6) error counts and per-poll deltas
+instead of cumulative totals. Implemented all three; Tier 3 items were
+drafted as separate issues (`plans/tier3-issue-drafts.md`, gh not
+authenticated in this environment).
+
+**Change.**
+
+- Store (new `store.FleetHistoryRepository`, migration
+  `00014_create_fleet_history.sql`):
+  - `fleet_history`: one row per (peer, minute) — folded gauges from
+    the peer's latest performance tick (avg GPU temp over GPUs that
+    report one, summed GPU memory, latest sys memory/disk) plus
+    cumulative `requests`/`http_errors` counters, and a `live` flag so
+    a failed probe is a downtime row rather than a zero-load reading.
+    Rows where the counters are unknown (dead probe, or stats endpoint
+    down while performance answered) store -1 sentinels instead of 0 —
+    storing 0 would make the next live round's delta spike to the
+    peer's whole lifetime count (fresh-eyes H1).
+  - `fleet_history_15m`: sum/count rollups (exact averages at read
+    time), max temp for hotspots, last counter values. Dead samples
+    increment `dead` only — diluting live averages with zeros would
+    fake a fleet-wide outage — and pass -1 counter sentinels so the
+    bucket's last values survive a downed peer. Re-inserting a minute
+    replaces the raw row and skips the fold (bucket counts minutes,
+    not probes — fresh-eyes M1), keeping the minute's first reading.
+  - `History` computes per-point req/min and err/min from counter
+    deltas, seeded with one baseline row before the window so the
+    first point has a real rate (no baseline = rates 0). Negative
+    deltas (peer restart resets counters) clamp to 0. The rollup read
+    projects sums into the same shape the raw tier scans.
+  - `Prune` deletes raw < 48 h and rollups < 30 d; the sampler calls
+    it every round.
+- Server (`internal/server/fleethistory.go`): a background sampler
+  started in `New`, stopped by `shutdownCtx` (hot config reloads
+  rebind it). Every minute it probes each configured peer's
+  control-plane only (`api/metrics/stats` + `api/performance`, same
+  timeouts/concurrency as the fleet page, overlap-guarded so a slow
+  round skips a tick) and inserts one sample. Endpoint
+  `GET /api/fleet/history?window=1h|6h|24h|7d|30d` (operator): short
+  windows read raw (60 s buckets), 7d/30d read rollups (900 s).
+- `/api/metrics/stats` gains `total_http_errors`
+  (SUM(resp_status_code >= 400)).
+- UI (`fleet.js`, `api.js`, `newpages.css`):
+  - History card between findings and the peer grid: 1H/6H/24H/7D/30D
+    tabs (reuses `ag-window-btn`), one band chart per metric (GPU
+    TEMP, GPU UTIL, MEMORY, VRAM, DECODE, REQ/MIN, ERR/MIN) — median
+    line over a min/max band across live peers per bucket; metrics
+    with no data drop out; a hint explains the per-minute fill-in when
+    empty. 60 s poll, own request-id guard.
+  - Totals strip: Errors chip (sum of peers' `total_http_errors` —
+    older peer builds report nothing and count as 0) and Req/min chip
+    from consecutive poll rounds, showing "—" until two rounds >= 30 s
+    apart so the 4 s server cache can't fabricate a huge rate.
+
+**Tests.** `TestStore_FleetHistoryTiers` (replace-on-same-minute with
+single rollup fold, raw rates incl. baseline seeding, live→dead→live
+outage recovery pinning no lifetime-count spike (fresh-eyes H1),
+rollup averages with dead excluded + max temp + counter-last, tier/
+range validation, both prunes) and
+`TestServer_FleetHistory_SamplerAndEndpoint` (round against a live
+and a dead stub peer: latest-tick folding incl. unreported temps,
+dead peer row, endpoint tiers, 400 on bad windows). Route table test
+gains `GET /api/fleet/history`. Stats test asserts the error count
+(filtered + unfiltered). Selftest: history card (tabs, 7 band charts,
+median labels, window switch refetch) and the totals chips; 189/189.
+`TestNosecLedgerInSync` forced a ledger update for the two new G202
+markers (docs/gosec-suppressions.md, 118 -> 120).
+
+Fresh-eyes review outcomes (all fixed, none deferred): H1 dead/partial
+probe rows poisoned raw-tier rates → -1 counter sentinels + carry-
+forward rate guard; M1 rollup fold double-counted re-inserted minutes →
+existence check makes the fold idempotent; M2 band pickers treated
+valid zero readings (idle util, quiet minutes) as missing → only temp/
+decode keep their 0 sentinels; L1 rollup sentinel off-by-one after a
+fully-dead bucket → covered by the prev<0 guard; L2 dead atomic overlap
+guard removed (round runs inline in the ticker goroutine); L3 history
+card visibility fought between the 10 s and 60 s polls → the fleet
+render owns it via a peer-count gate.
+
+**Commands.**
+
+    go test ./internal/...                       # 737 in the two touched packages
+    gosec GOOS=linux/darwin/windows              # 0 issues (after G104 fixes)
+    aidc-scan                                    # clean
+    go build -o build/llama-swap . && ui-selftest # 189/189 on a fresh server
+
+**Verification.** All internal tests pass; coverage on new Go code:
+InsertSample 89.5%, History 91.9%, fleetHistoryRound 85.3%,
+fleetSamplePeer 96.9%, foldLatestTick 96.4%, handleAPIFleetHistory
+81.8%; gosec clean on all three GOOS; aidc-scan clean.
+
+---
+
 ## 2026-12-23 — Fleet KPI strip, health findings, peer activity drill-down (issue #36)
 
 **Request.** Issue #36 asks which ideas to adopt from sparkDash for the

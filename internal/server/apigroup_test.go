@@ -633,6 +633,9 @@ func TestServer_APIMetricsStats(t *testing.T) {
 		{Timestamp: time.Unix(1, 0), Model: "m1", Tokens: TokenMetrics{InputTokens: 1, OutputTokens: 2, CachedTokens: 1, PromptPerSecond: 10, TokensPerSecond: 20}},
 		{Timestamp: time.Unix(2, 0), Model: "m1", Tokens: TokenMetrics{InputTokens: 3, OutputTokens: 4, PromptPerSecond: 30, TokensPerSecond: 40}},
 		{Timestamp: time.Unix(3, 0), Model: "m2", Tokens: TokenMetrics{InputTokens: 5, OutputTokens: 6, PromptPerSecond: 50}},
+		// failure rows count in TotalHTTPError but carry no tokens
+		{Timestamp: time.Unix(4, 0), Model: "m1", RespStatusCode: 429},
+		{Timestamp: time.Unix(5, 0), Model: "m2", RespStatusCode: 500},
 	} {
 		if _, ok := s.metrics.queueMetrics(entry); !ok {
 			t.Fatal("queueMetrics failed")
@@ -648,8 +651,13 @@ func TestServer_APIMetricsStats(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &stats); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if stats.TotalRequests != 2 || stats.TotalInputTokens != 4 || stats.TotalOutputTokens != 6 || stats.TotalCacheTokens != 1 {
+	// TotalRequests is the store's max-row-id marker (pre-port API), so it
+	// moves with the 429 row's id rather than counting rows.
+	if stats.TotalRequests != 4 || stats.TotalInputTokens != 4 || stats.TotalOutputTokens != 6 || stats.TotalCacheTokens != 1 {
 		t.Fatalf("stats = %+v", stats)
+	}
+	if stats.TotalHTTPError != 1 {
+		t.Fatalf("TotalHTTPError = %d, want 1 (m1's 429)", stats.TotalHTTPError)
 	}
 	if stats.PromptHistogram == nil || stats.GenerationHistogram == nil {
 		t.Fatalf("expected histograms: %+v", stats)
@@ -657,7 +665,7 @@ func TestServer_APIMetricsStats(t *testing.T) {
 	if len(stats.Models) != 1 || stats.Models[0].Model != "m1" {
 		t.Fatalf("models = %+v, want only m1", stats.Models)
 	}
-	if stats.Models[0].Requests != 2 || stats.Models[0].InputTokens != 4 || stats.Models[0].OutputTokens != 6 || stats.Models[0].CachedTokens != 1 {
+	if stats.Models[0].Requests != 3 || stats.Models[0].InputTokens != 4 || stats.Models[0].OutputTokens != 6 || stats.Models[0].CachedTokens != 1 {
 		t.Fatalf("m1 stats = %+v", stats.Models[0])
 	}
 	if stats.Models[0].AvgPromptSpeed == nil || *stats.Models[0].AvgPromptSpeed != 20 {
@@ -666,8 +674,8 @@ func TestServer_APIMetricsStats(t *testing.T) {
 	if stats.Models[0].AvgGenSpeed == nil || *stats.Models[0].AvgGenSpeed != 30 {
 		t.Fatalf("m1 avg gen speed = %v, want 30", stats.Models[0].AvgGenSpeed)
 	}
-	if !stats.Models[0].LastUsed.Equal(time.Unix(2, 0).UTC()) {
-		t.Fatalf("m1 last used = %v, want %v", stats.Models[0].LastUsed, time.Unix(2, 0).UTC())
+	if !stats.Models[0].LastUsed.Equal(time.Unix(4, 0).UTC()) {
+		t.Fatalf("m1 last used = %v, want %v", stats.Models[0].LastUsed, time.Unix(4, 0).UTC())
 	}
 
 	// Without a model filter the endpoint aggregates over every model.
@@ -679,14 +687,17 @@ func TestServer_APIMetricsStats(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &stats); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if stats.TotalRequests != 3 || len(stats.Models) != 2 {
+	if stats.TotalRequests != 5 || len(stats.Models) != 2 {
 		t.Fatalf("unfiltered stats = %+v", stats)
 	}
 	if stats.FirstTimestamp == nil || !stats.FirstTimestamp.Equal(time.Unix(1, 0).UTC()) {
 		t.Fatalf("first timestamp = %v", stats.FirstTimestamp)
 	}
-	if stats.LastTimestamp == nil || !stats.LastTimestamp.Equal(time.Unix(3, 0).UTC()) {
+	if stats.LastTimestamp == nil || !stats.LastTimestamp.Equal(time.Unix(5, 0).UTC()) {
 		t.Fatalf("last timestamp = %v", stats.LastTimestamp)
+	}
+	if stats.TotalHTTPError != 2 {
+		t.Fatalf("TotalHTTPError = %d, want 2 (429 + 500)", stats.TotalHTTPError)
 	}
 }
 

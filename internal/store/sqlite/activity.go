@@ -187,12 +187,13 @@ func (r *activityRepository) Stats(ctx context.Context, query store.ActivityStat
 			COALESCE(MAX(id), 0),
 			COALESCE(SUM(input_tokens), 0),
 			COALESCE(SUM(output_tokens), 0),
-			COALESCE(SUM(CASE WHEN cache_tokens > 0 THEN cache_tokens ELSE 0 END), 0)
+			COALESCE(SUM(CASE WHEN cache_tokens > 0 THEN cache_tokens ELSE 0 END), 0),
+			COALESCE(SUM(resp_status_code >= 400), 0)
 		FROM activity` + where
 	row := r.read.QueryRowContext(ctx, q, args...)
 
 	var stats store.ActivityStats
-	if err := row.Scan(&stats.TotalRequests, &stats.TotalInputTokens, &stats.TotalOutputTokens, &stats.TotalCacheTokens); err != nil {
+	if err := row.Scan(&stats.TotalRequests, &stats.TotalInputTokens, &stats.TotalOutputTokens, &stats.TotalCacheTokens, &stats.TotalHTTPError); err != nil {
 		return store.ActivityStats{}, fmt.Errorf("activity stats: %w", err)
 	}
 

@@ -28,6 +28,10 @@ type Store interface {
 	// ToolCalls returns the repository for tool call observations (#30).
 	ToolCalls() ToolCallRepository
 
+	// FleetHistory returns the repository for the fleet sampler's per-peer
+	// readings (issue #36 Tier 2).
+	FleetHistory() FleetHistoryRepository
+
 	// IsInMemory reports whether the activity database is not persisted to
 	// disk. In-memory stores are bounded by pruning rather than by disk.
 	IsInMemory() bool

@@ -118,6 +118,9 @@ func TestServer_RouteAccess(t *testing.T) {
 		"GET /api/metrics/tools":   operator,
 		"GET /api/fleet":           operator,
 
+		// fleet sampler history (#36 Tier 2)
+		"GET /api/fleet/history": operator,
+
 		// legacy unload alias
 		"POST /models/unload": operator,
 

@@ -5,7 +5,7 @@
 // follow issue #36 (sparkDash-inspired, built only from the /api/fleet
 // payload — no new peer probes).
 import { el, cleanupAll } from "../dom.js";
-import { getFleet } from "../api.js";
+import { getFleet, getFleetHistory } from "../api.js";
 import { connectionState } from "../theme.js";
 
 const nf = new Intl.NumberFormat();
@@ -316,6 +316,107 @@ function renderFindings(findingsEl, findings) {
   findingsEl.style.display = "";
 }
 
+// ── fleet history card (#36 Tier 2) ────────────────────────────────────────
+
+const HISTORY_WINDOWS = [
+  { id: "1h", label: "1H" },
+  { id: "6h", label: "6H" },
+  { id: "24h", label: "24H" },
+  { id: "7d", label: "7D" },
+  { id: "30d", label: "30D" },
+];
+
+// bandSeries folds the history response into per-metric fleet bands: for
+// every bucket, the median/min/max across live peers. Dead probes are
+// skipped (a down peer's zero gauges are not "cold"); a bucket vanishes
+// when no peer was live in it. Zero is valid data for util/memory/rates —
+// only temp 0 (unreported) and decode 0 (no model reporting a speed) are
+// sentinels and drop out.
+function bandSeries(hist, pick) {
+  const byTs = new Map();
+  for (const p of hist.peers ?? []) {
+    for (const s of p.samples ?? []) {
+      if (!s.live) continue;
+      const v = pick(s);
+      if (v == null) continue;
+      let arr = byTs.get(s.ts);
+      if (!arr) byTs.set(s.ts, (arr = []));
+      arr.push(v);
+    }
+  }
+  const ts = [...byTs.keys()].sort((a, b) => a - b);
+  return ts.map((t) => {
+    const vals = byTs.get(t).sort((a, b) => a - b);
+    const mid = Math.floor(vals.length / 2);
+    const med = vals.length % 2 ? vals[mid] : (vals[mid - 1] + vals[mid]) / 2;
+    return { ts: t, med, min: vals[0], max: vals[vals.length - 1] };
+  });
+}
+
+// bandSVG draws a median line over a min–max band (sparkDash-style band
+// chart). peak pins the scale; 0 scales to the data.
+function bandSVG(bands, peak) {
+  if (!bands || bands.length < 2) return "";
+  const W = 600;
+  const H = 110;
+  const peakV = peak > 0 ? peak : Math.max(...bands.map((b) => b.max), 1e-9);
+  const step = W / (bands.length - 1);
+  const y = (v) => H - 10 - (Math.min(v, peakV) / peakV) * (H - 20);
+  const band = bands.map((b, i) => `${(i * step).toFixed(1)},${y(b.max).toFixed(1)}`).join(" ") +
+    " " + bands.map((b, i) => `${((bands.length - 1 - i) * step).toFixed(1)},${y(bands[bands.length - 1 - i].min).toFixed(1)}`).join(" ");
+  const line = bands.map((b, i) => `${(i * step).toFixed(1)},${y(b.med).toFixed(1)}`).join(" ");
+  return `
+    <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" class="fleet-band-svg">
+      <polygon class="fleet-band-fill" points="${band}"/>
+      <polyline class="fleet-band-line" points="${line}"/>
+    </svg>`;
+}
+
+function bandCard(title, bands, peak, fmt, hint) {
+  const last = bands.length ? bands[bands.length - 1] : null;
+  return `<div class="fleet-band"${hint ? ` title="${escapeHtml(hint)}"` : ""}>
+    <div class="fleet-band-head">
+      <span class="fleet-band-title">${escapeHtml(title)}</span>
+      <span class="fleet-band-now">${last ? escapeHtml(fmt(last.med)) : "—"}</span>
+    </div>
+    ${bandSVG(bands, peak)}
+  </div>`;
+}
+
+const pctFmt = (v) => Math.round(v) + "%";
+const tpsFmt = (v) => v.toFixed(1) + " t/s";
+
+// renderHistory renders the history card: one band chart per metric over
+// the selected window's buckets.
+function renderHistory(historyEl, gridEl, tabsEl, data, window_, onPick) {
+  const tabs = HISTORY_WINDOWS.map((w) =>
+    `<button class="ag-window-btn${w.id === window_ ? " ag-window-active" : ""}" data-history-window="${w.id}">${w.label}</button>`
+  ).join("");
+  tabsEl.innerHTML = tabs;
+  tabsEl.querySelectorAll("[data-history-window]").forEach((btn) => {
+    btn.addEventListener("click", () => onPick(btn.getAttribute("data-history-window")));
+  });
+
+  const hasData = (hist, pick) => bandSeries(hist, pick).length >= 2;
+  const charts = [
+    ["GPU TEMP", (s) => s.temp_c || null, 100, (v) => Math.round(v) + "°C", "Fleet GPU temperature: median line, min–max band across live peers"],
+    ["GPU UTIL", (s) => s.gpu_util, 100, pctFmt, "Fleet GPU utilization across live peers"],
+    ["MEMORY", (s) => s.mem_pct, 100, pctFmt, "Fleet system memory use across live peers"],
+    ["VRAM", (s) => s.vram_pct, 100, pctFmt, "Fleet VRAM use; unified-memory peers report their pool here"],
+    ["DECODE", (s) => s.decode_tps || null, 0, tpsFmt, "Fleet decode speed (t/s) across live peers"],
+    ["REQ/MIN", (s) => s.req_per_min, 0, (v) => formatCompact(Math.round(v)), "Requests per minute across live peers"],
+    ["ERR/MIN", (s) => s.err_per_min, 0, (v) => formatCompact(Math.round(v)), "HTTP failures per minute across live peers"],
+  ].filter(([, pick]) => hasData(data, pick));
+
+  if (charts.length === 0) {
+    gridEl.innerHTML = `<p class="stats-table-hint">No fleet history yet — the sampler stores one reading per peer per minute, so charts fill in over time.</p>`;
+    return;
+  }
+  gridEl.innerHTML = charts
+    .map(([title, pick, peak, fmt, hint]) => bandCard(title, bandSeries(data, pick), peak, fmt, hint))
+    .join("");
+}
+
 export function FleetPage() {
   const root = el(`
     <div class="page page-fleet">
@@ -324,6 +425,13 @@ export function FleetPage() {
       <div class="fleet-totals card" data-totals style="display:none"></div>
       <div class="fleet-kpis card" data-kpis style="display:none"></div>
       <div class="fleet-findings" data-findings style="display:none"></div>
+      <div class="fleet-history card" data-history style="display:none">
+        <div class="fleet-history-head">
+          <span class="fleet-history-title">Fleet history</span>
+          <div class="ag-windows" data-history-tabs role="tablist" aria-label="History window"></div>
+        </div>
+        <div class="fleet-band-grid" data-history-grid></div>
+      </div>
       <div class="fleet-grid" data-peers></div>
       <div class="card fleet-empty" data-empty style="display:none">
         <p class="stats-table-hint">No peers configured. Add entries under <code>peers:</code> in the config to see every server in the fleet here.</p>
@@ -335,10 +443,41 @@ export function FleetPage() {
   const totalsEl = root.querySelector("[data-totals]");
   const kpisEl = root.querySelector("[data-kpis]");
   const findingsEl = root.querySelector("[data-findings]");
+  const historyEl = root.querySelector("[data-history]");
+  const historyGridEl = root.querySelector("[data-history-grid]");
+  const historyTabsEl = root.querySelector("[data-history-tabs]");
   const peersEl = root.querySelector("[data-peers]");
   const emptyEl = root.querySelector("[data-empty]");
 
   let requestID = 0;
+
+  // Previous round's totals for the client-side req/min delta.
+  let prevTotals = null;
+  let historyWindow = "24h";
+  let historyRequestID = 0;
+  let historyStarted = false;
+  // The card's visibility belongs to the fleet render (no peers configured
+  // = nothing to chart); refreshHistory respects that so the 10 s fleet
+  // poll and the 60 s history poll cannot fight over it.
+  let fleetPeerCount = 0;
+  async function refreshHistory() {
+    if (fleetPeerCount === 0) return;
+    const id = ++historyRequestID;
+    try {
+      const data = await getFleetHistory(historyWindow);
+      if (id !== historyRequestID) return;
+      historyEl.style.display = "";
+      renderHistory(historyEl, historyGridEl, historyTabsEl, data, historyWindow, pickHistoryWindow);
+    } catch (err) {
+      if (id !== historyRequestID) return;
+      console.error("Failed to load fleet history:", err);
+    }
+  }
+  function pickHistoryWindow(id) {
+    if (!HISTORY_WINDOWS.some((w) => w.id === id) || id === historyWindow) return;
+    historyWindow = id;
+    refreshHistory();
+  }
 
   function statChip(label, value) {
     return `<div class="fleet-chip"><span class="fleet-chip-value">${escapeHtml(value)}</span><span class="fleet-chip-label">${label}</span></div>`;
@@ -346,6 +485,7 @@ export function FleetPage() {
 
   function render(data) {
     const peers = data.peers ?? [];
+    fleetPeerCount = peers.length;
     emptyEl.style.display = peers.length === 0 ? "" : "none";
     subEl.textContent = `${peers.length} peer${peers.length === 1 ? "" : "s"} · probed ${new Date(data.fetched_at).toLocaleTimeString()}`;
 
@@ -353,7 +493,7 @@ export function FleetPage() {
     // non-llama-swap peer has no stats, and each peer carries its own
     // pricing so costs are never summed. The model chip counts every
     // peer's configured models, since those are shown on every card.
-    let live = 0, requests = 0, input = 0, output = 0, cached = 0, models = 0;
+    let live = 0, requests = 0, input = 0, output = 0, cached = 0, errors = 0, models = 0;
     for (const p of peers) {
       models += (p.models ?? []).length;
       if (p.status !== "live") continue;
@@ -362,15 +502,29 @@ export function FleetPage() {
       input += p.stats?.total_input_tokens ?? 0;
       output += p.stats?.total_output_tokens ?? 0;
       cached += p.stats?.total_cache_tokens ?? 0;
+      errors += p.stats?.total_http_errors ?? 0;
     }
     if (live > 0) {
       totalsEl.style.display = "";
+      // Per-minute request delta needs two rounds apart (>= 30 s): the
+      // server caches rounds for a few seconds, so a rapid manual refresh
+      // shows a placeholder instead of a bogus huge rate.
+      const now = Date.now();
+      let reqPerMin = null;
+      if (prevTotals && now > prevTotals.at) {
+        const dtMin = (now - prevTotals.at) / 60000;
+        const delta = requests - prevTotals.requests;
+        if (dtMin >= 0.5 && delta >= 0) reqPerMin = delta / dtMin;
+      }
+      prevTotals = { at: now, requests };
       totalsEl.innerHTML = [
         statChip("Live peers", `${live}/${peers.length}`),
         statChip("Requests", formatCompact(requests)),
         statChip("Input tokens", formatCompact(input)),
         statChip("Output tokens", formatCompact(output)),
         statChip("Cached tokens", formatCompact(cached)),
+        statChip("Errors", formatCompact(errors)),
+        statChip("Req/min", reqPerMin == null ? "—" : formatCompact(Math.round(reqPerMin))),
         statChip("Configured models", formatCompact(models)),
       ].join("");
     } else {
@@ -382,6 +536,7 @@ export function FleetPage() {
       totalsEl.style.display = "none";
       renderKpis(kpisEl, { temp: null, util: null, memPct: null, decode: null }, 0);
       renderFindings(findingsEl, []);
+      historyEl.style.display = "none";
       return;
     }
 
@@ -503,6 +658,12 @@ export function FleetPage() {
       const data = await getFleet();
       if (id !== requestID) return;
       render(data);
+      // First successful fleet round also seeds the history card (the 60 s
+      // timer covers the rest; by now render() has set fleetPeerCount).
+      if (!historyStarted) {
+        historyStarted = true;
+        refreshHistory();
+      }
     } catch (err) {
       if (id !== requestID) return;
       console.error("Failed to load fleet status:", err);
@@ -513,6 +674,8 @@ export function FleetPage() {
   }
 
   const timer = setInterval(refresh, POLL_MS);
+  // History buckets are minutes wide; a 60 s cadence is enough.
+  const historyTimer = setInterval(refreshHistory, 60000);
   const subs = [
     connectionState.subscribe((state) => {
       if (state === "connected") refresh();
@@ -526,6 +689,7 @@ export function FleetPage() {
     refresh,
     destroy() {
       clearInterval(timer);
+      clearInterval(historyTimer);
       cleanupAll(subs);
     },
   };

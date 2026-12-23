@@ -1040,6 +1040,18 @@
         {
           const realFetch = window.fetch;
           window.fetch = function (url) {
+            if (String(url).includes("/api/fleet/history")) {
+              // two peers over three 1-minute buckets plus a dead probe
+              const mk = (id, rows) => ({ id, samples: rows.map(([ts, live, temp, util, mem, vram, decode, req, err]) => (
+                { ts, live, temp_c: temp, gpu_util: util, mem_pct: mem, vram_pct: vram, decode_tps: decode, req_per_min: req, err_per_min: err } )) });
+              return Promise.resolve(new Response(JSON.stringify({
+                start: 1000, end: 1180, bucket_seconds: 60,
+                peers: [
+                  mk("box-a", [[1000, true, 60, 10, 50, 25, 20, 10, 0], [1060, true, 62, 20, 50, 25, 22, 12, 1], [1120, true, 64, 30, 50, 25, 24, 14, 0], [1180, false, 0, 0, 0, 0, 0, 0, 0]]),
+                  mk("mini-box", [[1000, true, 50, 40, 30, 20, 10, 5, 1], [1060, true, 52, 40, 30, 20, 10, 6, 1], [1120, true, 54, 40, 30, 20, 10, 7, 0]]),
+                ],
+              }), { status: 200 }));
+            }
             if (String(url).includes("/api/fleet")) {
               return Promise.resolve(new Response(JSON.stringify({
                 fetched_at: "2026-12-22T00:00:00Z",
@@ -1058,7 +1070,7 @@
                         { timestamp: "2026-01-01T00:00:10Z", gpu_util_pct: 45, mem_used_mb: 2048, mem_total_mb: 24576, temp_c: 70 },
                       ] },
                     loaded_models: [{ model: "model_a", state: "loaded" }],
-                    stats: { total_requests: 42, total_input_tokens: 100, total_output_tokens: 200, total_cache_tokens: 5 } },
+                    stats: { total_requests: 42, total_input_tokens: 100, total_output_tokens: 200, total_cache_tokens: 5, total_http_errors: 2 } },
                   // single-tick history (older peer build): current values
                   // still render as cards, without trend lines
                   { id: "mini-box", status: "live", kind: "llama-swap", version: "v1.2.0",
@@ -1102,7 +1114,7 @@
                         { timestamp: "2026-01-01T00:00:10Z", gpu_util_pct: 30, mem_used_mb: 15000, mem_total_mb: 24576, temp_c: 92 },
                       ] },
                     loaded_models: [{ model: "big", state: "loaded" }, { model: "bigger", state: "loaded" }],
-                    stats: { total_requests: 7, total_input_tokens: 1, total_output_tokens: 2, total_cache_tokens: 0,
+                    stats: { total_requests: 7, total_input_tokens: 1, total_output_tokens: 2, total_cache_tokens: 0, total_http_errors: 5,
                       models: [{ model: "big", avg_gen_speed: 30 }] } },
                   { id: "box-b", status: "upstream", models: ["relay/model"] },
                   { id: "box-c", status: "unreachable", error: "dial tcp: refused" },
@@ -1228,6 +1240,63 @@
             expect(link.getAttribute("href")).toBe("#/activity?peer=box-a");
             // loaded-model chips pin the model too
             expect(liveCard.querySelector(".fleet-loaded-model").getAttribute("href")).toBe("#/activity?peer=box-a&model=model_a");
+          });
+          await atest("fleet totals gain error count and req/min delta chips", () => {
+            const chips = [...page.el.querySelectorAll("[data-totals] .fleet-chip")].map((c) => [
+              c.querySelector(".fleet-chip-label").textContent,
+              c.querySelector(".fleet-chip-value").textContent,
+            ]);
+            const byLabel = Object.fromEntries(chips);
+            // 2 + 5 http errors across the live peers
+            expect(byLabel["Errors"]).toBe("7");
+            // the req/min delta needs two rounds >= 30 s apart; the rapid
+            // selftest refresh shows the placeholder, not a bogus rate
+            expect(byLabel["Req/min"]).toBe("—");
+          });
+          await atest("fleet history card renders band charts for the selected window", async () => {
+            const settleBands = async () => {
+              for (let i = 0; i < 50 && !page.el.querySelector(".fleet-band-fill"); i++) {
+                await new Promise((r) => setTimeout(r, 20));
+              }
+            };
+            await settleBands();
+            const hist = page.el.querySelector("[data-history]");
+            expect(hist.style.display).toBe("");
+            // 24H is the default window and renders active
+            expect(hist.querySelector(".ag-window-active").textContent).toBe("24H");
+            expect(hist.querySelectorAll("[data-history-window]").length).toBe(5);
+            // all seven metrics have data in the mock; the dead probe is
+            // skipped, so no chart is dropped
+            expect(hist.querySelectorAll(".fleet-band").length).toBe(7);
+            expect(hist.querySelectorAll(".fleet-band-fill").length).toBe(7);
+            // TEMP medians per bucket: (60+50)/2, (62+52)/2, (64+54)/2 —
+            // the label shows the last bucket's median
+            const tempCard = hist.querySelectorAll(".fleet-band")[0];
+            expect(tempCard.querySelector(".fleet-band-title").textContent).toBe("GPU TEMP");
+            expect(tempCard.querySelector(".fleet-band-now").textContent).toBe("59°C");
+            // a band chart is two elements: fill polygon + median polyline
+            expect(tempCard.querySelectorAll(".fleet-band-line").length).toBe(1);
+            // REQ/MIN medians: (10+5)/2, (12+6)/2, (14+7)/2 -> last 10.5 -> "11"
+            const charts = [...hist.querySelectorAll(".fleet-band")].map((c) => c.querySelector(".fleet-band-title").textContent);
+            expect(charts).toEqual(["GPU TEMP", "GPU UTIL", "MEMORY", "VRAM", "DECODE", "REQ/MIN", "ERR/MIN"]);
+            const reqCard = hist.querySelectorAll(".fleet-band")[5];
+            expect(reqCard.querySelector(".fleet-band-now").textContent).toBe("11");
+            // switching windows refetches with the new window param
+            const requested = [];
+            const realFetch2 = window.fetch;
+            window.fetch = function (url) {
+              if (String(url).includes("/api/fleet/history")) requested.push(String(url));
+              return realFetch2.apply(this, arguments);
+            };
+            try {
+              hist.querySelector('[data-history-window="7d"]').click();
+              for (let i = 0; i < 50 && !requested.some((u) => u.includes("window=7d")); i++) {
+                await new Promise((r) => setTimeout(r, 20));
+              }
+              expect(requested.some((u) => u.includes("window=7d"))).toBe(true);
+            } finally {
+              window.fetch = realFetch2;
+            }
           });
           page.destroy();
           page.el.remove();

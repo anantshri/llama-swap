@@ -393,6 +393,10 @@ func New(cfg config.Config, logs *logmon.Group, perfCtl *perf.Controller, st sto
 	}
 	s.tools = tools
 
+	// Fleet history sampling (#36 Tier 2): probes peers once a minute in
+	// the background and stops with this Server on shutdown/reload.
+	s.startFleetHistorySampler()
+
 	s.routes()
 	return s, nil
 }
@@ -690,6 +694,7 @@ func (s *Server) routes() {
 	rt.handleFunc("GET /api/tailcat", grant.Operator, s.handleAPITailcat)
 	rt.handleFunc("GET /api/peers", grant.Operator, s.handleAPIPeers)
 	rt.handleFunc("GET /api/fleet", grant.Operator, s.handleAPIFleet)
+	rt.handleFunc("GET /api/fleet/history", grant.Operator, s.handleAPIFleetHistory)
 	rt.handleFunc("POST /api/peers/{peer}/refresh", grant.Operator, s.handleAPIRefreshPeer)
 	rt.handleFunc("GET /api/captures/{id}", grant.Operator, s.handleAPICapture)
 	rt.handleFunc("DELETE /api/captures/{id}", grant.Operator, s.handleAPIDeleteCapture)

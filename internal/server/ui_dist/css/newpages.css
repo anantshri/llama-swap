@@ -586,3 +586,16 @@ a.fleet-loaded-model:hover { background: color-mix(in srgb, #10b981 18%, transpa
 .fleet-finding--critical { background: color-mix(in srgb, #ef4444 16%, transparent); color: #ef4444; border: 1px solid color-mix(in srgb, #ef4444 45%, transparent); }
 .fleet-activity-link { margin-left: auto; font-size: 0.7rem; color: var(--color-txtsecondary); text-decoration: none; border: 1px solid var(--color-border, #444); border-radius: 999px; padding: 0.06rem 0.55rem; }
 .fleet-activity-link:hover { color: var(--color-accent, #4e9afe); border-color: var(--color-accent, #4e9afe); }
+
+/* Fleet history (#36 Tier 2): band charts over the sampler's stored tiers */
+.fleet-history { padding: 0.75rem 1rem; margin-bottom: 0.9rem; }
+.fleet-history-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; margin-bottom: 0.6rem; }
+.fleet-history-title { font-size: 0.8rem; font-weight: 600; }
+.fleet-band-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); gap: 0.9rem; }
+.fleet-band { border: 1px solid var(--color-border, #444); border-radius: 6px; padding: 0.4rem 0.55rem; min-width: 0; }
+.fleet-band-head { display: flex; justify-content: space-between; align-items: baseline; gap: 0.5rem; }
+.fleet-band-title { font-size: 0.65rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--color-txtsecondary); }
+.fleet-band-now { font-size: 0.75rem; color: var(--color-txtmain); font-variant-numeric: tabular-nums; }
+.fleet-band-svg { width: 100%; height: 72px; display: block; margin-top: 0.25rem; }
+.fleet-band-fill { fill: color-mix(in srgb, var(--color-accent, #4e9afe) 18%, transparent); stroke: none; }
+.fleet-band-line { fill: none; stroke: var(--color-accent, #4e9afe); stroke-width: 1.5; }

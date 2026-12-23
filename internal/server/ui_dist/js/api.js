@@ -358,6 +358,15 @@ export async function getFleet() {
   return await response.json();
 }
 
+// getFleetHistory fetches the fleet sampler's stored readings for one
+// window (issue #36 Tier 2): per-peer gauges and counter deltas in 1-minute
+// (1h/6h/24h) or 15-minute (7d/30d) buckets.
+export async function getFleetHistory(window_) {
+  const response = await fetch(`/api/fleet/history?window=${encodeURIComponent(window_)}`);
+  if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+  return await response.json();
+}
+
 // getToolStats fetches the aggregated tool call statistics (issue #30).
 // params: { model, limit, after, before }.
 export async function getToolStats(params = {}) {

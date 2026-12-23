@@ -11,6 +11,21 @@ Long-form entries with full context live in
 ## [Unreleased]
 
 ### Added
+- **Fleet history tiers + band charts** (issue #36 Tier 2): a
+  background sampler stores one reading per peer per minute — GPU
+  temp/util, memory/VRAM/disk, decode t/s and cumulative request/
+  error counters — kept 48 hours, rolled up into 15-minute buckets
+  kept 30 days, pruned on every round. A history card on the fleet
+  tab charts 1H/6H/24H (raw) and 7D/30D (rollup) windows as
+  median-line + min/max-band charts across live peers for GPU temp,
+  utilization, memory, VRAM, decode, requests/min and errors/min;
+  dead probes are excluded from gauges and a peer's first-ever
+  sample has no rate. Endpoint: `GET /api/fleet/history` (operator).
+- **Fleet error counts and request deltas** (issue #36 Tier 2):
+  `/api/metrics/stats` now reports `total_http_errors`; the fleet
+  totals strip gains an Errors chip and a Req/min chip computed
+  from consecutive poll rounds (placeholder until two rounds >= 30 s
+  apart, so a manual refresh cannot fabricate a rate).
 - **Fleet KPI strip, health findings, peer activity drill-down**
   (issue #36, sparkDash-inspired): the totals strip gains a fleet
   hardware row — average GPU temp, GPU util, pool-based memory and
