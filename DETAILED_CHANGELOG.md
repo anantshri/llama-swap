@@ -5,6 +5,62 @@ High-level summaries live in [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
+## 2026-12-23 — Unified-memory fleet cards (GB10/DGX Spark)
+
+**Reported.** On GB10/DGX Spark-class boxes there is no separate VRAM —
+the GPU uses system memory — so the fleet card's RAM + VRAM pair is
+redundant there, while discrete-GPU boxes genuinely need both.
+
+**Fix.** Per-peer detection in the fleet render: when the GPU memory
+total matches the system memory total within 5%, the RAM + VRAM cards
+collapse into one full-width MEMORY (UNIFIED) card (same series/scale
+as RAM), and GPU util pairs with CPU in row 2 — the 2-column spark
+grid stays even (TEMP wide / CPU|GPU / MEM wide). Discrete peers are
+unchanged (TEMP / CPU|RAM / VRAM|GPU).
+
+The perf stream carries no unified/integrated flag, and the hardware
+catalog's `memory.kind` is not reliably populated across detectors
+(DRM detect labels NVIDIA cards "shared_system" when sysfs
+`mem_info_vram_total` reads 0), so the comparison uses the reported
+totals themselves — which is exactly what the cards would display.
+
+**Tests.** Selftest fleet mock gains spark-box (GB10-style, GPU total
+== system total): asserts the 4-card layout, wide TEMP/MEM cards,
+no VRAM text; mini-box (sparse) kept with distinct totals. 183/183
+selftests; `aidc-scan` clean.
+
+---
+
+## 2026-12-23 — Graph menu clipping, fleet sparse-peer fallback, histograms toggle
+
+**Reported.** (1) /fleet showed only CPU and RAM. (2) The graph
+show/hide menu was confined inside the graphs card — with fewer
+sections visible the card shrank and the menu got cut off. (3) The
+Prompt Processing / Token Generation histograms should be part of the
+toggling.
+
+**Cause and fix.**
+1. gpu_stats from peers on older builds holds only latest-tick values,
+   so the VRAM/GPU/TEMP series had <2 points and `sparkCard` dropped
+   the cards. `sparkCard` now renders from a single reading (current
+   value only, hover notes the missing history); trend lines still
+   require 2+ points. Also fixed a double label: `sparkSVG` emitted
+   `.fleet-spark-now` and `sparkCard` added a second one.
+2. `.card { overflow: hidden }` clipped the popover; the graphs card
+   overrides to `overflow: visible`. Verified on a 351px card: the
+   408px popover renders fully (extendsPastCard true), overlaying the
+   cards below.
+3. `graphSectionsHidden` moved to module scope and exported;
+   SECTION_DEFS gains "Speed histograms"; pages/activity.js toggles
+   `.activity-histograms` in the stats card from a subscription.
+
+**Tests.** Fleet mock gains mini-box (single-tick sys+gpu history):
+5 current-value cards, no `.fleet-spark-line`, labels asserted;
+totals updated (2/4 live, 45 requests). 182/182 selftests;
+`aidc-scan` clean.
+
+---
+
 ## 2026-12-23 — Activity graphs: show/hide menu
 
 **What.** The graphs card gains a sliders-icon menu (top right,

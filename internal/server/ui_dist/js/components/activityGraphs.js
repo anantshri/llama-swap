@@ -23,9 +23,15 @@ const WINDOWS = [
   { id: "30d", label: "30D" },
 ];
 
-// Toggleable graph sections (the menu on the graphs card). Routes and Tasks
-// render in one grid cell but toggle separately.
+// Toggleable blocks on the Activity page. "histograms" hides the stats
+// card's speed histograms (wired by pages/activity.js); the rest are graph
+// sections. Routes and Tasks render in one grid cell but toggle separately.
+export const graphSectionsHidden = persistent("activity-graph-hidden", []);
+// Guard against a corrupted (non-array) persisted value blanking the card.
+if (!Array.isArray(graphSectionsHidden.get())) graphSectionsHidden.set([]);
+
 const SECTION_DEFS = [
+  { key: "histograms", label: "Speed histograms" },
   { key: "requests", label: "Requests" },
   { key: "tokens", label: "Tokens" },
   { key: "latency", label: "Request latency" },
@@ -82,11 +88,7 @@ function barRow(label, value, denom, color, title) {
 
 export function ActivityGraphs() {
   const window_ = persistent("activity-graph-window", "7d");
-  // Section keys that are hidden; storing hidden (not visible) so new
-  // sections show up by default.
-  const hiddenSections = persistent("activity-graph-hidden", []);
-  // Guard against a corrupted (non-array) persisted value blanking the card.
-  if (!Array.isArray(hiddenSections.get())) hiddenSections.set([]);
+  const hiddenSections = graphSectionsHidden;
   const selected = new Set(); // model IDs the graphs filter on
   let overview = null;
   let diagnostics = null;

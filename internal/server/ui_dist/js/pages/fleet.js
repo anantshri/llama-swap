@@ -47,21 +47,24 @@ function sparkSVG(values, max, unit) {
     .map((v, i) => `${(i * step).toFixed(1)},${(H - 6 - (Math.min(v, peak) / peak) * (H - 12)).toFixed(1)}`)
     .join(" ");
   const last = values[values.length - 1];
+  // The current-value label (.fleet-spark-now) is added by sparkCard.
   return `
     <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" class="fleet-spark-svg">
       <polyline points="${pts}" fill="none" stroke="currentColor" stroke-width="1.5" class="fleet-spark-line"/>
       <circle cx="${W}" cy="${(H - 6 - (Math.min(last, peak) / peak) * (H - 12)).toFixed(1)}" r="2.5" class="fleet-spark-dot"/>
-    </svg>
-    <div class="fleet-spark-now">${escapeHtml(unit)}</div>`;
+    </svg>`;
 }
 
 function sparkCard(title, values, max, unit, extraClass = "") {
-  if (!values || values.length < 2) return "";
-  return `
-    <div class="fleet-spark ${extraClass}">
-      <div class="fleet-spark-title">${escapeHtml(title)}</div>
-      ${sparkSVG(values, max, unit)}
-    </div>`;
+  if (!values || values.length === 0) return "";
+  // Peers on older builds report only their latest GPU reading; show the
+  // current value without a trend line instead of dropping the card.
+  const chart = sparkSVG(values, max, unit);
+  return `<div class="fleet-spark ${extraClass}"${chart ? "" : ` title="no trend history from this peer"`}>
+    <div class="fleet-spark-title">${escapeHtml(title)}</div>
+    ${chart}
+    <div class="fleet-spark-now">${escapeHtml(unit)}</div>
+  </div>`;
 }
 
 // perfSeries flattens the peer's /api/performance payload into chart series:
@@ -222,13 +225,31 @@ export function FleetPage() {
         let graphs = "";
         if (p.status === "live") {
           const ser = perfSeries(p.performance);
-          const sparkRows = [
-            sparkCard("GPU TEMP", ser.gpuTemp, 100, ser.gpuTemp.length ? ser.gpuTemp[ser.gpuTemp.length - 1].toFixed(0) + "°C" : "", "fleet-spark--wide"),
-            sparkCard("CPU", ser.cpu, 100, ser.cpu.length ? ser.cpu[ser.cpu.length - 1].toFixed(0) + "%" : ""),
-            sparkCard("RAM", ser.ramUsed, ser.ramTotal ?? 0, ser.ramTotal ? `${gb(ser.ramUsed[ser.ramUsed.length - 1])} / ${gb(ser.ramTotal)}` : ""),
-            sparkCard("VRAM", ser.vramUsed, ser.vramTotal ?? 0, ser.vramTotal ? `${gb(ser.vramUsed[ser.vramUsed.length - 1])} / ${gb(ser.vramTotal)}` : ""),
-            sparkCard("GPU", ser.gpuUtil, 100, ser.gpuUtil.length ? ser.gpuUtil[ser.gpuUtil.length - 1].toFixed(0) + "%" : ""),
-          ].join("");
+          // Unified-memory systems (GB10/DGX Spark, Apple Silicon): the GPU
+          // reports the system memory as its own, so RAM and VRAM are the
+          // same pool — one wide memory card replaces the RAM + VRAM pair.
+          const unifiedMem = !!(ser.ramTotal && ser.vramTotal &&
+            Math.abs(ser.vramTotal - ser.ramTotal) / ser.ramTotal <= 0.05);
+          const tempLabel = ser.gpuTemp.length ? ser.gpuTemp[ser.gpuTemp.length - 1].toFixed(0) + "°C" : "";
+          const cpuLabel = ser.cpu.length ? ser.cpu[ser.cpu.length - 1].toFixed(0) + "%" : "";
+          const gpuLabel = ser.gpuUtil.length ? ser.gpuUtil[ser.gpuUtil.length - 1].toFixed(0) + "%" : "";
+          const ramLabel = ser.ramTotal ? `${gb(ser.ramUsed[ser.ramUsed.length - 1])} / ${gb(ser.ramTotal)}` : "";
+          const vramLabel = ser.vramTotal ? `${gb(ser.vramUsed[ser.vramUsed.length - 1])} / ${gb(ser.vramTotal)}` : "";
+          const sparkRows = (unifiedMem
+            ? [
+                sparkCard("GPU TEMP", ser.gpuTemp, 100, tempLabel, "fleet-spark--wide"),
+                sparkCard("CPU", ser.cpu, 100, cpuLabel),
+                sparkCard("GPU", ser.gpuUtil, 100, gpuLabel),
+                sparkCard("MEMORY (UNIFIED)", ser.ramUsed, ser.ramTotal ?? 0, ramLabel, "fleet-spark--wide"),
+              ]
+            : [
+                sparkCard("GPU TEMP", ser.gpuTemp, 100, tempLabel, "fleet-spark--wide"),
+                sparkCard("CPU", ser.cpu, 100, cpuLabel),
+                sparkCard("RAM", ser.ramUsed, ser.ramTotal ?? 0, ramLabel),
+                sparkCard("VRAM", ser.vramUsed, ser.vramTotal ?? 0, vramLabel),
+                sparkCard("GPU", ser.gpuUtil, 100, gpuLabel),
+              ]
+          ).join("");
           graphs = `<div class="fleet-sparks">${sparkRows}</div>`;
           if (ser.disk && ser.disk.total > 0) {
             graphs += `<div class="fleet-disk">Disk: ${gb(ser.disk.free)} free of ${gb(ser.disk.total)}</div>`;

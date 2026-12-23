@@ -5,7 +5,7 @@ import { el, cleanupAll } from "../dom.js";
 import { activityRevision, getActivityStats } from "../api.js";
 import { connectionState } from "../theme.js";
 import { ActivityStats } from "../components/activityStats.js";
-import { ActivityGraphs } from "../components/activityGraphs.js";
+import { ActivityGraphs, graphSectionsHidden } from "../components/activityGraphs.js";
 import { ActivityTable } from "../components/activityTable.js";
 
 // SSE-driven refreshes are throttled to one per second.
@@ -58,6 +58,13 @@ export function ActivityPage() {
   }
 
   let seenRevision = activityRevision.get();
+  // The graphs card's show/hide menu also gates the stats card's speed
+  // histograms ("Speed histograms" entry).
+  const applySectionVisibility = () => {
+    const hidden = new Set(graphSectionsHidden.get());
+    const histograms = stats.el.querySelector(".activity-histograms");
+    if (histograms) histograms.style.display = hidden.has("histograms") ? "none" : "";
+  };
   const subs = [
     activityRevision.subscribe((revision) => {
       // New activity only changes what page 1 shows; skip refreshes while the
@@ -73,8 +80,10 @@ export function ActivityPage() {
         if (!document.hidden) graphs.refresh();
       }
     }),
+    graphSectionsHidden.subscribe(applySectionVisibility),
   ];
 
+  applySectionVisibility();
   refreshStats();
 
   return {

@@ -1058,6 +1058,34 @@
                       ] },
                     loaded_models: [{ model: "model_a", state: "loaded" }],
                     stats: { total_requests: 42, total_input_tokens: 100, total_output_tokens: 200, total_cache_tokens: 5 } },
+                  // single-tick history (older peer build): current values
+                  // still render as cards, without trend lines
+                  { id: "mini-box", status: "live", kind: "llama-swap", version: "v1.2.0",
+                    models: ["tiny"],
+                    performance: { enabled: true,
+                      sys_stats: [
+                        { timestamp: "2026-01-01T00:00:00Z", cpu_util_per_core: [33], mem_total_mb: 16384, mem_used_mb: 4096, disk_total_mb: 256000, disk_free_mb: 51200 },
+                      ],
+                      gpu_stats: [
+                        { timestamp: "2026-01-01T00:00:00Z", gpu_util_pct: 40, mem_used_mb: 1024, mem_total_mb: 8192, temp_c: 51 },
+                      ] },
+                    loaded_models: [],
+                    stats: { total_requests: 3, total_input_tokens: 10, total_output_tokens: 20, total_cache_tokens: 0 } },
+                  // unified-memory system (GB10-style): GPU total == system
+                  // total -> one MEMORY (UNIFIED) card replaces RAM + VRAM
+                  { id: "spark-box", status: "live", kind: "llama-swap", version: "v1.2.3 (abcdef1)",
+                    models: ["gb10-model"],
+                    performance: { enabled: true,
+                      sys_stats: [
+                        { timestamp: "2026-01-01T00:00:00Z", cpu_util_per_core: [20], mem_total_mb: 131072, mem_used_mb: 40000, disk_total_mb: 1024000, disk_free_mb: 900000 },
+                        { timestamp: "2026-01-01T00:00:10Z", cpu_util_per_core: [60], mem_total_mb: 131072, mem_used_mb: 60000, disk_total_mb: 1024000, disk_free_mb: 890000 },
+                      ],
+                      gpu_stats: [
+                        { timestamp: "2026-01-01T00:00:00Z", gpu_util_pct: 15, mem_used_mb: 40000, mem_total_mb: 131072, temp_c: 44 },
+                        { timestamp: "2026-01-01T00:00:10Z", gpu_util_pct: 75, mem_used_mb: 60000, mem_total_mb: 131072, temp_c: 50 },
+                      ] },
+                    loaded_models: [],
+                    stats: { total_requests: 1, total_input_tokens: 5, total_output_tokens: 10, total_cache_tokens: 0 } },
                   { id: "box-b", status: "upstream", models: ["relay/model"] },
                   { id: "box-c", status: "unreachable", error: "dial tcp: refused" },
                 ],
@@ -1075,11 +1103,11 @@
           await settle();
           await atest("fleet cards, totals and statuses render", () => {
             const cards = [...page.el.querySelectorAll(".fleet-peer")];
-            expect(cards.length).toBe(3);
+            expect(cards.length).toBe(5);
             expect(page.el.querySelector(".fleet-status--live").textContent).toBe("Live");
-            expect([...page.el.querySelectorAll(".fleet-id")].map((el) => el.textContent)).toEqual(["box-a", "box-b", "box-c"]);
-            expect(page.el.querySelector("[data-totals]").textContent).toContain("1/3");
-            expect(page.el.querySelector("[data-totals]").textContent).toContain("42");
+            expect([...page.el.querySelectorAll(".fleet-id")].map((el) => el.textContent)).toEqual(["box-a", "mini-box", "spark-box", "box-b", "box-c"]);
+            expect(page.el.querySelector("[data-totals]").textContent).toContain("3/5");
+            expect(page.el.querySelector("[data-totals]").textContent).toContain("46");
             expect(page.el.textContent).toContain("model_a");
             expect(page.el.textContent).toContain("not a llama-swap");
             expect(page.el.textContent).toContain("refused");
@@ -1099,6 +1127,38 @@
             expect(liveCard.textContent).toContain("Disk:");
             expect(liveCard.textContent).toContain("100.0 GB free");
             expect(liveCard.querySelector(".fleet-loaded-model").textContent).toBe("model_a");
+            // A peer whose gpu/sys history is a single tick (older build)
+            // still gets current-value cards — just without trend lines.
+            const sparse = [...page.el.querySelectorAll(".fleet-peer")][1];
+            expect(sparse.querySelector(".fleet-id").textContent).toBe("mini-box");
+            expect(sparse.querySelectorAll(".fleet-spark").length).toBe(5);
+            expect(sparse.querySelector(".fleet-spark-line")).toBeNull();
+            const sparseCards = [...sparse.querySelectorAll(".fleet-spark")].map((c) => [
+              c.querySelector(".fleet-spark-title").textContent,
+              c.querySelector(".fleet-spark-now").textContent,
+            ]);
+            expect(sparseCards).toEqual([
+              ["GPU TEMP", "51°C"], ["CPU", "33%"], ["RAM", "4.0 GB / 16.0 GB"], ["VRAM", "1.0 GB / 8.0 GB"], ["GPU", "40%"],
+            ]);
+          });
+          await atest("unified-memory peers merge RAM and VRAM into one card", () => {
+            // GB10-style: GPU total == system total -> RAM + VRAM collapse
+            // into a single wide MEMORY (UNIFIED) card; the grid stays even
+            // (TEMP spans row 1, CPU|GPU row 2, MEM row 3).
+            const unified = [...page.el.querySelectorAll(".fleet-peer")][2];
+            expect(unified.querySelector(".fleet-id").textContent).toBe("spark-box");
+            const cards = [...unified.querySelectorAll(".fleet-spark")].map((c) => [
+              c.querySelector(".fleet-spark-title").textContent,
+              c.classList.contains("fleet-spark--wide"),
+              c.querySelector(".fleet-spark-now").textContent,
+            ]);
+            expect(cards).toEqual([
+              ["GPU TEMP", true, "50°C"],
+              ["CPU", false, "60%"],
+              ["GPU", false, "75%"],
+              ["MEMORY (UNIFIED)", true, "58.6 GB / 128.0 GB"],
+            ]);
+            expect(unified.textContent).notToContain("VRAM");
           });
           page.destroy();
           page.el.remove();

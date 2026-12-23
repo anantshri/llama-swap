@@ -808,7 +808,9 @@ table td { padding: 0.5rem; }
 
 /* ── Activity graphs (#1435 vanilla port) ─────────────────────────────────── */
 
-.activity-graphs { margin: 1rem 0 1rem; padding: 0.75rem; }
+/* overflow: visible overrides .card's clipping so the graph show/hide
+   popover can extend past the card edge when the card is short. */
+.activity-graphs { margin: 1rem 0 1rem; padding: 0.75rem; overflow: visible; }
 .ag-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; margin-bottom: 0.75rem; }
 .ag-windows { display: inline-flex; border: 1px solid var(--color-border, #444); border-radius: 6px; overflow: hidden; }
 .ag-window-btn {

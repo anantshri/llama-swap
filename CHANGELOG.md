@@ -12,10 +12,12 @@ Long-form entries with full context live in
 
 ### Added
 - **Per-graph show/hide on the Activity tab**: a menu on the graphs
-  card toggles each section (Requests, Tokens, Request latency,
-  Output by hour, Model share, Token ratios, Prompt sizes, Routes,
-  Tasks, Per-model diagnostics) independently; choices persist per
-  browser, and hiding everything shows a recovery hint.
+  card toggles each section (Speed histograms, Requests, Tokens,
+  Request latency, Output by hour, Model share, Token ratios, Prompt
+  sizes, Routes, Tasks, Per-model diagnostics) independently; choices
+  persist per browser, and hiding everything shows a recovery hint.
+  "Speed histograms" hides the prompt/token-processing charts on the
+  stats card.
 - **Fleet hardware view** (issue #31 feedback): per-peer cards show
   CPU/RAM/VRAM/GPU-util sparklines and the disk space of live llama-swap
   peers, plus which models are loaded with their process state. New
@@ -403,6 +405,20 @@ Long-form entries with full context live in
   serving peer ID.
 
 ### Fixed
+- **Fleet spark cards dropped peers without GPU history**: a peer whose
+  `gpu_stats`/`sys_stats` carries a single reading (older peer build)
+  lost its VRAM/GPU/TEMP cards entirely — the fleet showed only CPU
+  and RAM. Cards now render with the current value (hover explains the
+  missing trend line); full history still draws the trend graph.
+- **Fleet unified-memory systems showed redundant RAM + VRAM**: on
+  GB10/DGX Spark-style boxes the GPU reports the system memory as its
+  own, so both cards tracked the same pool. When the GPU memory total
+  matches the system total (±5%), the pair collapses into one
+  full-width MEMORY (UNIFIED) card (CPU pairs with GPU util instead).
+- **Graph show/hide menu was clipped by the card**: `.card` clips
+  children, so the popover cut off whenever the graphs card was short
+  (few sections visible). The graphs card no longer clips; the menu
+  can extend past its edge.
 - **Menu document listeners leaked across SPA navigation**: the
   activity table's columns menu and the graphs card's show/hide menu
   attached `document` click/keydown handlers that were never removed
