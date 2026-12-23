@@ -59,6 +59,7 @@
       import { LogPanel } from "/ui/js/components/logPanel.js";
       import { StatsPage } from "/ui/js/pages/stats.js";
       import { FleetPage } from "/ui/js/pages/fleet.js";
+      import { ActivityPage } from "/ui/js/pages/activity.js";
       import { ActivityTable } from "/ui/js/components/activityTable.js";
       import { ActivityGraphs } from "/ui/js/components/activityGraphs.js";
       import { observable } from "/ui/js/store.js";
@@ -1086,6 +1087,23 @@
                       ] },
                     loaded_models: [],
                     stats: { total_requests: 1, total_input_tokens: 5, total_output_tokens: 10, total_cache_tokens: 0 } },
+                  // unhealthy peer (#36 findings): hot GPU, tight RAM, nearly
+                  // full disk, several loaded models, a catalog error
+                  { id: "hot-box", status: "live", kind: "llama-swap", version: "v1.2.3 (abcdef1)",
+                    models: ["big", "bigger"],
+                    catalog: { source: "peer", available: 2, lastError: "stale catalog" },
+                    performance: { enabled: true,
+                      sys_stats: [
+                        { timestamp: "2026-01-01T00:00:00Z", cpu_util_per_core: [80], mem_total_mb: 16384, mem_used_mb: 15000, disk_total_mb: 512000, disk_free_mb: 25000 },
+                        { timestamp: "2026-01-01T00:00:10Z", cpu_util_per_core: [90], mem_total_mb: 16384, mem_used_mb: 15500, disk_total_mb: 512000, disk_free_mb: 20000 },
+                      ],
+                      gpu_stats: [
+                        { timestamp: "2026-01-01T00:00:00Z", gpu_util_pct: 20, mem_used_mb: 14000, mem_total_mb: 24576, temp_c: 88 },
+                        { timestamp: "2026-01-01T00:00:10Z", gpu_util_pct: 30, mem_used_mb: 15000, mem_total_mb: 24576, temp_c: 92 },
+                      ] },
+                    loaded_models: [{ model: "big", state: "loaded" }, { model: "bigger", state: "loaded" }],
+                    stats: { total_requests: 7, total_input_tokens: 1, total_output_tokens: 2, total_cache_tokens: 0,
+                      models: [{ model: "big", avg_gen_speed: 30 }] } },
                   { id: "box-b", status: "upstream", models: ["relay/model"] },
                   { id: "box-c", status: "unreachable", error: "dial tcp: refused" },
                 ],
@@ -1103,11 +1121,11 @@
           await settle();
           await atest("fleet cards, totals and statuses render", () => {
             const cards = [...page.el.querySelectorAll(".fleet-peer")];
-            expect(cards.length).toBe(5);
+            expect(cards.length).toBe(6);
             expect(page.el.querySelector(".fleet-status--live").textContent).toBe("Live");
-            expect([...page.el.querySelectorAll(".fleet-id")].map((el) => el.textContent)).toEqual(["box-a", "mini-box", "spark-box", "box-b", "box-c"]);
-            expect(page.el.querySelector("[data-totals]").textContent).toContain("3/5");
-            expect(page.el.querySelector("[data-totals]").textContent).toContain("46");
+            expect([...page.el.querySelectorAll(".fleet-id")].map((el) => el.textContent)).toEqual(["box-a", "mini-box", "spark-box", "hot-box", "box-b", "box-c"]);
+            expect(page.el.querySelector("[data-totals]").textContent).toContain("4/6");
+            expect(page.el.querySelector("[data-totals]").textContent).toContain("53");
             expect(page.el.textContent).toContain("model_a");
             expect(page.el.textContent).toContain("not a llama-swap");
             expect(page.el.textContent).toContain("refused");
@@ -1160,8 +1178,106 @@
             ]);
             expect(unified.textContent).notToContain("VRAM");
           });
+          await atest("fleet KPI strip averages live peers with trend lines", async () => {
+            // First round: values only (a trend needs two samples).
+            const kpis = page.el.querySelector("[data-kpis]");
+            expect(kpis.style.display).toBe("");
+            const texts = [...kpis.querySelectorAll(".fleet-kpi")].map((k) => [
+              k.querySelector(".fleet-chip-label").textContent,
+              k.querySelector(".fleet-chip-value").textContent,
+            ]);
+            expect(texts).toEqual([
+              ["FLEET GPU TEMP", "65°C"], // (66+51+50+92)/4
+              ["FLEET GPU UTIL", "50%"], // (55+40+75+30)/4
+              ["FLEET MEMORY", "48%"], // 85740/180224 MB, pool-based
+              ["FLEET VRAM", "27%"], // 22168/81920 MB, unified peers excluded
+              ["FLEET DECODE", "30.0 t/s"], // only hot-box reports a speed
+            ]);
+            expect(kpis.querySelector(".fleet-spark-line")).toBeNull();
+            // A second poll round draws the trend lines.
+            await page.refresh();
+            expect(kpis.querySelectorAll(".fleet-spark-line").length).toBe(5);
+            // percent ratios plot on the 0-100 scale, not flattened onto
+            // the baseline (regression guard for the trend-scale bug)
+            const memKpi = [...kpis.querySelectorAll(".fleet-kpi")].find((k) => k.querySelector(".fleet-chip-label").textContent === "FLEET MEMORY");
+            expect(memKpi.querySelector(".fleet-spark-line").getAttribute("points")).notToContain(",38");
+          });
+          await atest("fleet findings flag hot, full and unreachable peers", () => {
+            const findings = [...page.el.querySelectorAll(".fleet-finding")].map((f) => [
+              f.classList.contains("fleet-finding--critical") ? "critical" : "warn",
+              f.textContent,
+              f.getAttribute("href"),
+            ]);
+            // findings render in peer order: hot-box's five first, then
+            // box-c (last peer in the payload)
+            expect(findings).toEqual([
+              ["critical", "hot-box: GPU temp 92°C", "#/activity?peer=hot-box"],
+              ["warn", "hot-box: RAM 95% used", "#/activity?peer=hot-box"],
+              ["critical", "hot-box: disk 4% free", "#/activity?peer=hot-box"],
+              ["warn", "hot-box: 2 models loaded", "#/activity?peer=hot-box"],
+              ["warn", "hot-box: catalog error", "#/activity?peer=hot-box"],
+              ["critical", "box-c: unreachable", "#/activity?peer=box-c"],
+            ]);
+            // details ride on the title attribute
+            expect([...page.el.querySelectorAll(".fleet-finding")].find((f) => f.textContent.includes("unreachable")).title).toContain("refused");
+            expect([...page.el.querySelectorAll(".fleet-finding")].find((f) => f.textContent.includes("catalog")).title).toBe("stale catalog");
+          });
+          await atest("fleet cards link into peer activity (#36 drill-down)", () => {
+            const liveCard = [...page.el.querySelectorAll(".fleet-peer")][0];
+            const link = liveCard.querySelector(".fleet-activity-link");
+            expect(link.getAttribute("href")).toBe("#/activity?peer=box-a");
+            // loaded-model chips pin the model too
+            expect(liveCard.querySelector(".fleet-loaded-model").getAttribute("href")).toBe("#/activity?peer=box-a&model=model_a");
+          });
           page.destroy();
           page.el.remove();
+          window.fetch = realFetch;
+        }
+
+        group("activity page — fleet drill-down params");
+        {
+          const realFetch = window.fetch;
+          const requested = [];
+          window.fetch = function (url) {
+            const asString = String(url);
+            requested.push(asString);
+            if (asString.includes("/api/metrics/activity")) {
+              return Promise.resolve(new Response(JSON.stringify({ data: [], total: 0, page: 1, total_pages: 0 }), { status: 200 }));
+            }
+            if (asString.includes("/api/metrics/overview")) {
+              return Promise.resolve(new Response(JSON.stringify({ start: 0, end: 0, bucket_seconds: 300, buckets: [], models: [], recorded_models: [] }), { status: 200 }));
+            }
+            if (asString.includes("/api/metrics/diagnostics")) {
+              return Promise.resolve(new Response(JSON.stringify({ recorded_models: [] }), { status: 200 }));
+            }
+            if (asString.includes("/api/metrics/stats")) {
+              return Promise.resolve(new Response(JSON.stringify({ total_requests: 0, total_input_tokens: 0, total_output_tokens: 0, total_cache_tokens: 0 }), { status: 200 }));
+            }
+            return realFetch.apply(this, arguments);
+          };
+          const realHash = location.hash;
+          location.hash = "#/activity?peer=box-a&model=model_a";
+          const page = ActivityPage();
+          document.body.appendChild(page.el);
+          const settle = async () => {
+            for (let i = 0; i < 50 && !page.el.querySelector(".activity-table-title").textContent.includes("box-a"); i++) {
+              await new Promise((r) => setTimeout(r, 20));
+            }
+          };
+          await settle();
+          await atest("activity page pins table and graphs to the hash's peer/model", () => {
+            const list = requested.find((u) => u.includes("/api/metrics/activity"));
+            expect(list).toContain("peer=box-a");
+            expect(list).toContain("model=model_a");
+            const overview = requested.find((u) => u.includes("/api/metrics/overview"));
+            expect(overview).toContain("peer=box-a");
+            // the table names its scope so a shared URL's filter is visible
+            expect(page.el.querySelector(".activity-table-title").textContent).toContain("box-a");
+            expect(page.el.querySelector(".activity-table-title").textContent).toContain("model_a");
+          });
+          page.destroy();
+          page.el.remove();
+          location.hash = realHash;
           window.fetch = realFetch;
         }
 

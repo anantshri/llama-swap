@@ -5,6 +5,91 @@ High-level summaries live in [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
+## 2026-12-23 — Fleet KPI strip, health findings, peer activity drill-down (issue #36)
+
+**Request.** Issue #36 asks which ideas to adopt from sparkDash for the
+/fleet page. A survey in the issue recommended starting with the
+"Tier 1" slice: a fleet KPI strip with averages + trends, health
+findings from data already in the payload, and per-peer drill-down
+into activity. Implemented that slice.
+
+**Change.**
+
+- `ui_dist/js/pages/fleet.js`:
+  - Fleet KPI strip (`.fleet-kpis` card under the totals): average
+    GPU temp, GPU util, pool-based MEMORY and VRAM percentages and
+    decode t/s over live peers, each with a trend sparkline. Samples
+    live in a module-level 90-sample ring (≈15 min at the 10 s poll)
+    so revisiting the page continues the trends. Memory percentages
+    are pool-based (Σused/Σtotal), and unified-memory pools count
+    once — summing them as VRAM too would double the fleet's bytes.
+    Percent ratios plot scaled ×100 (a fresh-eyes review caught the
+    first version plotting 0–1 ratios against a 0–100 pin: flat
+    lines).
+  - Health findings (`.fleet-findings` row): warn/critical chips per
+    peer — unreachable, GPU temp ≥85/≥90 °C, RAM/VRAM ≥90/≥97 %,
+    disk <10/<5 % free, >1 loaded model, catalog `lastError` — each
+    linking to `#/activity?peer=<id>`. Only payload-derived rules;
+    the sparkDash rules that need SSH/sysfs (Xid/OOM, SMART, RoCE,
+    link speed) have no HTTP equivalent and are deliberately absent.
+  - Drill-down: peer card heads get an Activity link
+    (`#/activity?peer=<id>`); loaded-model chips link with the model
+    too (`#/activity?peer=<id>&model=<id>` — the peer-local id
+    matches the row's stored model_id). `FleetPage` now exposes
+    `refresh()` (selftest drives a second poll round without waiting
+    10 s).
+- `ui_dist/js/pages/activity.js`: reads `peer`/`model` from the route
+  hash (`#/activity?peer=…`) once at mount (the router remounts on
+  hash-path change) and pins the table and graphs.
+- `ui_dist/js/components/activityTable.js`: `peer` option → `?peer=`
+  on list requests; pinned scopes named in the table title; the
+  in-flight panel is labeled "all peers" when peer-pinned (entries
+  carry no peer id, so it cannot be scoped — labeled, not faked).
+- `ui_dist/js/components/activityGraphs.js`: `peer` option forwarded
+  to overview/diagnostics.
+- `ui_dist/js/api.js`: `getActivity`/`graphQuery` send `peer`.
+- `internal/store/activity.go`: `ActivityFilter.PeerID`.
+- `internal/store/sqlite/activity.go`: `activityWhere` gains a
+  parameterized `peer_id = ?` term; `activityRecordedModels` takes
+  the peer scope (filter applied before grouping so the recursive
+  pair-walk's index seeks are unchanged).
+- `internal/store/sqlite/activity_diagnostics.go`: forwards the
+  scope.
+- `internal/server/apigroup.go`: `parseActivityQuery` and
+  `activityGraphWindow` parse `?peer=` (trimmed; unknown ids just
+  match no rows, same as `model`).
+- CSS: KPI chips, finding chips (warn amber / critical red), the
+  Activity link, and `a.fleet-loaded-model` hover.
+
+**Tests.** Go: `TestServer_APIMetricsActivityPeerFilter` (peer alone,
+combined with model, no-overlap and unknown-peer cases),
+`TestServer_ActivityOverviewPeerFilter` (graph window scoping +
+recorded models), `TestActivity_RecordedModelsMatchesFullScan` now
+also covers the scoped variant. Selftest: hot-box fixture (hot GPU,
+tight RAM, nearly-full disk, 2 loaded models, catalog error) drives
+KPI values ((66+51+50+92)/4 = 65 °C etc.), findings order/content,
+trend-line rendering and the drill-down hrefs; a new activity-page
+group asserts the hash params reach the list/overview requests. Note:
+an earlier "183/183 all green" run was an artifact of a stale server
+already listening on 8081 serving the old embedded UI — the fresh run
+is 187/187 (a fresh-eyes reviewer hit the real failures and traced
+the stale-server cause; also fixed their M1 trend-scale, L1 dead
+destructure, L2 VRAM-only hide condition, L3 in-flight label).
+
+**Commands.**
+
+    go test ./internal/...
+    go build -o build/llama-swap . && (server on 8081)
+    python3 scripts/ci/ui-selftest.py --url http://127.0.0.1:8081  # 187/187
+    gosec (GOOS=linux/darwin/windows)  # 0 issues
+    aidc-scan                           # clean
+
+**Verification.** 735 Go tests in internal; 187/187 selftests; gosec
+clean on all three GOOS values; `aidc-scan` clean (semgrep, gitleaks,
+gosec).
+
+---
+
 ## 2026-12-23 — Unified-memory fleet cards (GB10/DGX Spark)
 
 **Reported.** On GB10/DGX Spark-class boxes there is no separate VRAM —

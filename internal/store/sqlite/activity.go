@@ -385,7 +385,7 @@ func (r *activityRepository) Overview(ctx context.Context, filter store.Activity
 		return overview.Models[i].Model < overview.Models[j].Model
 	})
 
-	overview.RecordedModels, err = r.activityRecordedModels(ctx)
+	overview.RecordedModels, err = r.activityRecordedModels(ctx, filter.PeerID)
 	return overview, err
 }
 
@@ -439,12 +439,25 @@ func activityBucketIndex(starts []int64, timestamp int64) int {
 	return sort.Search(len(starts), func(i int) bool { return starts[i] > timestamp }) - 1
 }
 
-func (r *activityRepository) activityRecordedModels(ctx context.Context) ([]store.RecordedActivityModel, error) {
+// activityRecordedModels lists every recorded (model, peer) pair. peerID
+// scopes the list to one peer's models (the fleet drill-down); empty means
+// every peer.
+func (r *activityRepository) activityRecordedModels(ctx context.Context, peerID string) ([]store.RecordedActivityModel, error) {
 	// Each step seeks idx_activity_model_peer to the next distinct pair: the
 	// next peer of the same model, else the first pair of the next model. The
 	// list then costs two index lookups per pair rather than a scan of every
 	// row, which grows without bound in an on-disk store. A single row-value
 	// comparison seeks on model_id alone and still reads each model's rows.
+	//
+	// The pair walk ignores peerID (the recursion has no peer bound); a
+	// non-empty peerID filters the pairs before grouping instead, so the
+	// seek pattern — and its index use — is unchanged.
+	peerCond := ""
+	var args []any
+	if peerID != "" {
+		peerCond = " AND peer_id = ?"
+		args = append(args, peerID)
+	}
 	catalog, err := r.read.QueryContext(ctx, `
 		WITH RECURSIVE pairs(model_id, peer_id) AS (
 			SELECT '', ''
@@ -458,7 +471,7 @@ func (r *activityRepository) activityRecordedModels(ctx context.Context) ([]stor
 				 ORDER BY model_id, peer_id LIMIT 1))
 		)
 		SELECT (`+activityModelID+`) AS qualified_model, MAX(peer_id)
-		FROM pairs WHERE model_id != '' GROUP BY qualified_model ORDER BY qualified_model`)
+		FROM pairs WHERE model_id != ''`+peerCond+` GROUP BY qualified_model ORDER BY qualified_model`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -566,6 +579,13 @@ func activityWhere(filter store.ActivityFilter) (string, []any) {
 	}
 	addModels("model_id", filter.Models)
 	addModels("("+activityModelID+")", filter.ModelScope)
+
+	if filter.PeerID != "" {
+		// A literal match: peer IDs come from config, but SQL wildcard
+		// characters in one stay data.
+		conditions = append(conditions, "peer_id = ?")
+		args = append(args, filter.PeerID)
+	}
 
 	if !filter.Start.IsZero() {
 		conditions = append(conditions, "ts_created >= ?")

@@ -11,10 +11,30 @@ import { ActivityTable } from "../components/activityTable.js";
 // SSE-driven refreshes are throttled to one per second.
 const REFRESH_THROTTLE_MS = 1000;
 
+// hashScope reads this page's filter params out of the route hash
+// (e.g. "#/activity?peer=box-a&model=m1"), as sent by the fleet page's
+// drill-down links. Empty values mean unfiltered. The router remounts the
+// page whenever the hash path changes, so params are read once at mount.
+function hashScope() {
+  const raw = location.hash.split("?")[1] || "";
+  const query = new URLSearchParams(raw);
+  return {
+    peer: query.get("peer") || "",
+    model: query.get("model") || "",
+  };
+}
+
 export function ActivityPage() {
+  const scope = hashScope();
   const stats = ActivityStats();
-  const graphs = ActivityGraphs();
-  const table = ActivityTable({ showModel: true, showPagination: true, storagePrefix: "activity" });
+  const graphs = ActivityGraphs({ peer: scope.peer });
+  const table = ActivityTable({
+    showModel: true,
+    showPagination: true,
+    storagePrefix: "activity",
+    model: scope.model,
+    peer: scope.peer,
+  });
 
   const root = el(`
     <div class="page page-activity">

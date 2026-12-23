@@ -1,7 +1,9 @@
 // Fleet page: live status and stats for every configured peer (issue #31).
 // The backend probes the peers server-side (peer API keys never reach the
 // browser) and caches the round for a few seconds; the page polls on top of
-// that.
+// that. The fleet KPI strip, health findings and activity drill-down links
+// follow issue #36 (sparkDash-inspired, built only from the /api/fleet
+// payload — no new peer probes).
 import { el, cleanupAll } from "../dom.js";
 import { getFleet } from "../api.js";
 import { connectionState } from "../theme.js";
@@ -14,6 +16,18 @@ const STATUS_LABEL = {
   upstream: "Upstream",
   unreachable: "Unreachable",
 };
+
+// ── health thresholds (#36) ────────────────────────────────────────────────
+// sparkDash-style finding rules that need only the fleet payload: temps,
+// memory/disk pressure, multi-model loads and catalog errors. Rules that
+// need host access (Xid/OOM, SMART, link speeds) have no HTTP equivalent
+// and are deliberately absent.
+const TEMP_WARN_C = 85;
+const TEMP_CRIT_C = 90;
+const MEM_WARN = 0.9;
+const MEM_CRIT = 0.97;
+const DISK_WARN = 0.1;
+const DISK_CRIT = 0.05;
 
 function formatCompact(n) {
   if (!Number.isFinite(n)) return "0";
@@ -125,12 +139,191 @@ function gb(mb) {
   return (mb / 1024).toFixed(1) + " GB";
 }
 
+const lastOf = (arr) => (arr && arr.length > 0 ? arr[arr.length - 1] : null);
+
+// isUnifiedMem reports whether the peer reports one shared RAM/VRAM pool
+// (GB10/DGX Spark, Apple Silicon): the GPU total matches the system total.
+function isUnifiedMem(ser) {
+  return !!(ser.ramTotal && ser.vramTotal &&
+    Math.abs(ser.vramTotal - ser.ramTotal) / ser.ramTotal <= 0.05);
+}
+
+function peerGenSpeed(stats) {
+  const models = stats?.models;
+  if (!Array.isArray(models)) return null;
+  return models
+    .map((m) => m.avg_gen_speed ?? m.tokens_per_second)
+    .find((v) => Number.isFinite(v) && v > 0) ?? null;
+}
+
+// ── fleet KPI strip (#36) ──────────────────────────────────────────────────
+
+// KPI trend samples, one per poll round, kept at module level so revisiting
+// the page continues the trend lines instead of restarting them (sparkDash's
+// FleetKpis behavior). 90 samples ≈ 15 minutes at the 10 s poll.
+const MAX_KPI_SAMPLES = 90;
+const kpiHistory = [];
+
+// fleetSample averages the live peers' latest readings into one fleet KPI
+// sample. Memory percentages are pool-based — summed used MB over summed
+// total MB — not a mean of per-peer percentages, so a small idle box does
+// not dilute a big busy one.
+function fleetSample(perPeer) {
+  let tempSum = 0, tempN = 0, utilSum = 0, utilN = 0;
+  let memUsed = 0, memTotal = 0, vramUsed = 0, vramTotal = 0;
+  let decodeSum = 0, decodeN = 0;
+  for (const { ser, genSpeed } of perPeer.values()) {
+    const temp = lastOf(ser.gpuTemp);
+    if (temp != null) { tempSum += temp; tempN++; }
+    const util = lastOf(ser.gpuUtil);
+    if (util != null) { utilSum += util; utilN++; }
+    const ramUsed = lastOf(ser.ramUsed);
+    if (ramUsed != null && ser.ramTotal > 0) { memUsed += ramUsed; memTotal += ser.ramTotal; }
+    const unified = isUnifiedMem(ser);
+    const vram = lastOf(ser.vramUsed);
+    // A unified pool is counted once (as RAM); summing it again as VRAM
+    // would double the fleet's memory.
+    if (vram != null && ser.vramTotal > 0 && !unified) { vramUsed += vram; vramTotal += ser.vramTotal; }
+    if (genSpeed != null) { decodeSum += genSpeed; decodeN++; }
+  }
+  return {
+    temp: tempN > 0 ? tempSum / tempN : null,
+    util: utilN > 0 ? utilSum / utilN : null,
+    memPct: memTotal > 0 ? memUsed / memTotal : null,
+    memUsed, memTotal,
+    vramPct: vramTotal > 0 ? vramUsed / vramTotal : null,
+    vramUsed, vramTotal,
+    decode: decodeN > 0 ? decodeSum / decodeN : null,
+  };
+}
+
+function pushKpiSample(sample) {
+  kpiHistory.push(sample);
+  if (kpiHistory.length > MAX_KPI_SAMPLES) kpiHistory.shift();
+}
+
+// kpiSeries pulls one field out of the sample history for its trend line.
+function kpiSeries(pick) {
+  return kpiHistory.map(pick).filter((v) => v != null);
+}
+
+function kpiChip(label, value, series, max, title) {
+  // The trend needs two samples; the first round renders values only.
+  const spark = sparkSVG(series, max, "");
+  return `<div class="fleet-kpi"${title ? ` title="${escapeHtml(title)}"` : ""}>
+    <div class="fleet-kpi-head">
+      <span class="fleet-chip-value">${escapeHtml(value)}</span>
+      <span class="fleet-chip-label">${escapeHtml(label)}</span>
+    </div>
+    ${spark}
+  </div>`;
+}
+
+function renderKpis(kpisEl, sample, liveCount) {
+  if (liveCount === 0 ||
+    (sample.temp == null && sample.util == null && sample.memPct == null &&
+      sample.vramPct == null && sample.decode == null)) {
+    kpisEl.style.display = "none";
+    kpisEl.innerHTML = "";
+    return;
+  }
+  const chips = [];
+  if (sample.temp != null) {
+    chips.push(kpiChip("FLEET GPU TEMP", Math.round(sample.temp) + "°C", kpiSeries((s) => s.temp), 100,
+      "Average of live peers' latest GPU temperature"));
+  }
+  if (sample.util != null) {
+    chips.push(kpiChip("FLEET GPU UTIL", Math.round(sample.util) + "%", kpiSeries((s) => s.util), 100,
+      "Average of live peers' latest GPU utilization"));
+  }
+  if (sample.memPct != null) {
+    chips.push(kpiChip("FLEET MEMORY", Math.round(sample.memPct * 100) + "%", kpiSeries((s) => s.memPct * 100), 100,
+      `${gb(sample.memUsed)} of ${gb(sample.memTotal)} across live peers`));
+  }
+  if (sample.vramPct != null) {
+    chips.push(kpiChip("FLEET VRAM", Math.round(sample.vramPct * 100) + "%", kpiSeries((s) => s.vramPct * 100), 100,
+      `${gb(sample.vramUsed)} of ${gb(sample.vramTotal)} (unified-memory peers counted once)`));
+  }
+  if (sample.decode != null) {
+    chips.push(kpiChip("FLEET DECODE", sample.decode.toFixed(1) + " t/s", kpiSeries((s) => s.decode), 0,
+      "Average decode speed of live peers that report one"));
+  }
+  kpisEl.innerHTML = chips.join("");
+  kpisEl.style.display = chips.length > 0 ? "" : "none";
+}
+
+// ── health findings (#36) ──────────────────────────────────────────────────
+
+// fleetFindings evaluates the payload-only health rules per live peer (and
+// reachability for every peer). Each finding is peer-scoped and links into
+// that peer's activity.
+function fleetFindings(peers, perPeer) {
+  const out = [];
+  for (const p of peers) {
+    const add = (severity, title, detail) =>
+      out.push({ severity, peer: p.id, title, detail: detail || title });
+    if (p.status === "unreachable") {
+      add("critical", "unreachable", p.error);
+      continue;
+    }
+    if (p.status !== "live") continue;
+    const entry = perPeer.get(p.id);
+    if (!entry) continue;
+    const { ser, unified } = entry;
+
+    const temp = lastOf(ser.gpuTemp);
+    if (temp != null && temp >= TEMP_CRIT_C) add("critical", `GPU temp ${Math.round(temp)}°C`);
+    else if (temp != null && temp >= TEMP_WARN_C) add("warn", `GPU temp ${Math.round(temp)}°C`);
+
+    const memPct = ser.ramTotal > 0 ? (lastOf(ser.ramUsed) ?? 0) / ser.ramTotal : 0;
+    const memSeverity = memPct >= MEM_CRIT ? "critical" : memPct >= MEM_WARN ? "warn" : null;
+    if (memSeverity) {
+      add(memSeverity, unified ? `memory ${Math.round(memPct * 100)}% used` : `RAM ${Math.round(memPct * 100)}% used`);
+    }
+    // A unified pool is the same bytes as RAM — reporting it twice would
+    // double-flag one condition.
+    if (!unified) {
+      const vramPct = ser.vramTotal > 0 ? (lastOf(ser.vramUsed) ?? 0) / ser.vramTotal : 0;
+      const vramSeverity = vramPct >= MEM_CRIT ? "critical" : vramPct >= MEM_WARN ? "warn" : null;
+      if (vramSeverity) add(vramSeverity, `VRAM ${Math.round(vramPct * 100)}% used`);
+    }
+
+    if (ser.disk && ser.disk.total > 0) {
+      const freePct = ser.disk.free / ser.disk.total;
+      const diskSeverity = freePct < DISK_CRIT ? "critical" : freePct < DISK_WARN ? "warn" : null;
+      if (diskSeverity) add(diskSeverity, `disk ${Math.round(freePct * 100)}% free`);
+    }
+
+    if ((p.loaded_models ?? []).length > 1) {
+      add("warn", `${p.loaded_models.length} models loaded`, p.loaded_models.map((m) => m.model).join(", "));
+    }
+    if (p.catalog?.lastError) {
+      add("warn", "catalog error", p.catalog.lastError);
+    }
+  }
+  return out;
+}
+
+function renderFindings(findingsEl, findings) {
+  if (findings.length === 0) {
+    findingsEl.style.display = "none";
+    findingsEl.innerHTML = "";
+    return;
+  }
+  findingsEl.innerHTML = findings
+    .map((f) => `<a class="fleet-finding fleet-finding--${f.severity}" href="#/activity?peer=${encodeURIComponent(f.peer)}" title="${escapeHtml(f.detail)}">${escapeHtml(f.peer)}: ${escapeHtml(f.title)}</a>`)
+    .join("");
+  findingsEl.style.display = "";
+}
+
 export function FleetPage() {
   const root = el(`
     <div class="page page-fleet">
       <h2 class="stats-heading">Fleet</h2>
       <p class="fleet-sub" data-sub></p>
       <div class="fleet-totals card" data-totals style="display:none"></div>
+      <div class="fleet-kpis card" data-kpis style="display:none"></div>
+      <div class="fleet-findings" data-findings style="display:none"></div>
       <div class="fleet-grid" data-peers></div>
       <div class="card fleet-empty" data-empty style="display:none">
         <p class="stats-table-hint">No peers configured. Add entries under <code>peers:</code> in the config to see every server in the fleet here.</p>
@@ -140,6 +333,8 @@ export function FleetPage() {
 
   const subEl = root.querySelector("[data-sub]");
   const totalsEl = root.querySelector("[data-totals]");
+  const kpisEl = root.querySelector("[data-kpis]");
+  const findingsEl = root.querySelector("[data-findings]");
   const peersEl = root.querySelector("[data-peers]");
   const emptyEl = root.querySelector("[data-empty]");
 
@@ -184,15 +379,34 @@ export function FleetPage() {
 
     if (peers.length === 0) {
       peersEl.innerHTML = "";
+      totalsEl.style.display = "none";
+      renderKpis(kpisEl, { temp: null, util: null, memPct: null, decode: null }, 0);
+      renderFindings(findingsEl, []);
       return;
     }
+
+    // One perfSeries per live peer feeds the cards, the fleet KPI sample
+    // and the health findings; computing it once keeps the three views in
+    // agreement.
+    const perPeer = new Map();
+    for (const p of peers) {
+      if (p.status !== "live") continue;
+      const ser = perfSeries(p.performance);
+      perPeer.set(p.id, { ser, unified: isUnifiedMem(ser), genSpeed: peerGenSpeed(p.stats) });
+    }
+
+    const sample = fleetSample(perPeer);
+    pushKpiSample(sample);
+    renderKpis(kpisEl, sample, live);
+    renderFindings(findingsEl, fleetFindings(peers, perPeer));
 
     peersEl.innerHTML = peers
       .map((p) => {
         const s = p.stats ?? {};
-        const genSpeed = Array.isArray(s.models) && s.models.length > 0
-          ? s.models.map((m) => m.avg_gen_speed ?? m.tokens_per_second).find((v) => Number.isFinite(v) && v > 0)
-          : null;
+        const entry = perPeer.get(p.id);
+        const genSpeed = entry?.genSpeed ?? null;
+        const ser = entry?.ser ?? null;
+        const unified = entry?.unified ?? false;
 
         const modelList = (p.models ?? []).length > 0
           ? `<div class="fleet-models">${(p.models ?? []).slice(0, 8).map((m) => `<span class="fleet-model">${escapeHtml(m)}</span>`).join("")}` +
@@ -223,19 +437,15 @@ export function FleetPage() {
         // TEMP leads and spans the full row (fleet-spark--wide): five
         // same-size cards would orphan one in the 2-column grid.
         let graphs = "";
-        if (p.status === "live") {
-          const ser = perfSeries(p.performance);
-          // Unified-memory systems (GB10/DGX Spark, Apple Silicon): the GPU
-          // reports the system memory as its own, so RAM and VRAM are the
-          // same pool — one wide memory card replaces the RAM + VRAM pair.
-          const unifiedMem = !!(ser.ramTotal && ser.vramTotal &&
-            Math.abs(ser.vramTotal - ser.ramTotal) / ser.ramTotal <= 0.05);
+        if (p.status === "live" && ser) {
+          // Unified-memory systems: one wide memory card replaces the
+          // RAM + VRAM pair.
           const tempLabel = ser.gpuTemp.length ? ser.gpuTemp[ser.gpuTemp.length - 1].toFixed(0) + "°C" : "";
           const cpuLabel = ser.cpu.length ? ser.cpu[ser.cpu.length - 1].toFixed(0) + "%" : "";
           const gpuLabel = ser.gpuUtil.length ? ser.gpuUtil[ser.gpuUtil.length - 1].toFixed(0) + "%" : "";
           const ramLabel = ser.ramTotal ? `${gb(ser.ramUsed[ser.ramUsed.length - 1])} / ${gb(ser.ramTotal)}` : "";
           const vramLabel = ser.vramTotal ? `${gb(ser.vramUsed[ser.vramUsed.length - 1])} / ${gb(ser.vramTotal)}` : "";
-          const sparkRows = (unifiedMem
+          const sparkRows = (unified
             ? [
                 sparkCard("GPU TEMP", ser.gpuTemp, 100, tempLabel, "fleet-spark--wide"),
                 sparkCard("CPU", ser.cpu, 100, cpuLabel),
@@ -256,12 +466,14 @@ export function FleetPage() {
           }
         }
 
-        // Loaded models with their process state.
+        // Loaded models with their process state. Each chip drills into the
+        // peer's request history (#36); the peer-local model id matches the
+        // activity row's stored model_id.
         const loaded = (p.loaded_models ?? []);
         const loadedLine = p.status === "live"
           ? (loaded.length > 0
             ? `<div class="fleet-loaded"><span class="fleet-loaded-label">Loaded:</span>${loaded
-                .map((m) => `<span class="fleet-loaded-model" title="${escapeHtml(m.state)}">${escapeHtml(m.model)}</span>`)
+                .map((m) => `<a class="fleet-loaded-model" title="${escapeHtml(m.state)} — view requests" href="#/activity?peer=${encodeURIComponent(p.id)}&model=${encodeURIComponent(m.model)}">${escapeHtml(m.model)}</a>`)
                 .join("")}</div>`
             : `<div class="fleet-loaded muted">No model loaded</div>`)
           : "";
@@ -272,6 +484,7 @@ export function FleetPage() {
               <span class="fleet-status fleet-status--${p.status}" title="${escapeHtml(p.status)}">${STATUS_LABEL[p.status] || escapeHtml(p.status)}</span>
               <span class="fleet-id">${escapeHtml(p.id)}</span>
               ${p.version ? `<span class="fleet-version">${escapeHtml(p.version)}</span>` : ""}
+              <a class="fleet-activity-link" href="#/activity?peer=${encodeURIComponent(p.id)}" title="View this peer's request history">Activity</a>
             </div>
             ${detail}
             ${graphs}
@@ -310,6 +523,7 @@ export function FleetPage() {
 
   return {
     el: root,
+    refresh,
     destroy() {
       clearInterval(timer);
       cleanupAll(subs);

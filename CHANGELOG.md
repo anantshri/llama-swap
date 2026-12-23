@@ -11,6 +11,21 @@ Long-form entries with full context live in
 ## [Unreleased]
 
 ### Added
+- **Fleet KPI strip, health findings, peer activity drill-down**
+  (issue #36, sparkDash-inspired): the totals strip gains a fleet
+  hardware row — average GPU temp, GPU util, pool-based memory and
+  VRAM percentages and decode t/s across live peers, each with a
+  client-side trend sparkline kept across page visits. Health
+  findings computed only from the `/api/fleet` payload render as
+  warn/critical chips (peer unreachable; GPU temp ≥85/≥90 °C; RAM/
+  VRAM ≥90/≥97 % used; disk <10/<5 % free; several models loaded;
+  peer catalog errors) and link into the flagged peer's activity.
+  Peer cards link to `#/activity?peer=<id>` and loaded-model chips
+  to `#/activity?peer=<id>&model=<id>`. The activity list, overview
+  and diagnostics endpoints accept `?peer=` (a `PeerID` term in
+  `store.ActivityFilter`), and the graphs' recorded-model list
+  scopes to the pinned peer; the pinned scope is named in the table
+  title.
 - **Per-graph show/hide on the Activity tab**: a menu on the graphs
   card toggles each section (Speed histograms, Requests, Tokens,
   Request latency, Output by hour, Model share, Token ratios, Prompt

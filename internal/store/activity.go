@@ -77,6 +77,7 @@ type ActivityLogEntry struct {
 type ActivityFilter struct {
 	Models     []string       // model IN (...); blank entries are ignored, empty matches all models
 	ModelScope []string       // same filter using qualified peer model IDs
+	PeerID     string         // literal peer_id match; empty matches every peer
 	Start      time.Time      // inclusive lower bound on Timestamp; zero is unbounded
 	End        time.Time      // inclusive upper bound on Timestamp; zero is unbounded
 	BucketZone *time.Location // graph bucket alignment; nil uses UTC

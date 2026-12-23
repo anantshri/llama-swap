@@ -86,7 +86,7 @@ function barRow(label, value, denom, color, title) {
     </div>`;
 }
 
-export function ActivityGraphs() {
+export function ActivityGraphs({ peer = "" } = {}) {
   const window_ = persistent("activity-graph-window", "7d");
   const hiddenSections = graphSectionsHidden;
   const selected = new Set(); // model IDs the graphs filter on
@@ -185,6 +185,7 @@ export function ActivityGraphs() {
     const params = { window: window_.get() };
     const models = modelScope();
     if (models.length > 0) params.models = models;
+    if (peer) params.peer = peer;
     loading = true;
     render();
     try {

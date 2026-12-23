@@ -346,7 +346,13 @@ func activityGraphWindow(r *http.Request) (store.ActivityFilter, time.Duration, 
 		}
 	}
 	end := time.Now().Truncate(time.Second)
-	return store.ActivityFilter{Start: end.Add(-span), End: end, BucketZone: zone, ModelScope: r.URL.Query()["model"]}, bucket, nil
+	return store.ActivityFilter{
+		Start:      end.Add(-span),
+		End:        end,
+		BucketZone: zone,
+		ModelScope: r.URL.Query()["model"],
+		PeerID:     strings.TrimSpace(r.URL.Query().Get("peer")),
+	}, bucket, nil
 }
 
 // handleAPIActivityOverview serves the graph buckets: per-model request and
@@ -398,6 +404,9 @@ func parseActivityQuery(r *http.Request) (store.ActivityQuery, error) {
 			query.Models = append(query.Models, model)
 		}
 	}
+	// peer pins the rows to one peer's requests (?peer=box-a). Sent by the
+	// fleet page's drill-down links.
+	query.PeerID = strings.TrimSpace(r.URL.Query().Get("peer"))
 
 	start, err := parseActivityTime(r, "start")
 	if err != nil {
