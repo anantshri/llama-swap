@@ -836,6 +836,15 @@ table td { padding: 0.5rem; }
 /* Chart tick labels: smaller than .hist-label (26px, sized for the wide
    token histograms); 16px in viewBox units keeps axis text readable without
    clipping or dwarfing the chart. */
+/* The timeline charts render 600-wide viewBoxes sized for half of this grid
+   (16px ag-tick labels land ~1:1); wide cells span both columns. */
+.ag-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(30rem, 1fr)); gap: 0 1.5rem; align-items: start; margin-top: 0.25rem; }
+.ag-cell { min-width: 0; }
+.ag-cell--wide { grid-column: 1 / -1; }
+/* Timeline svgs cap so a single-column layout never over-scales the ticks. */
+.ag-cell .ag-svg:not(.ag-svg-heat) { max-width: 48rem; }
+/* Show/hide menu anchor (reuses the table's activity-columns-menu styles). */
+.ag-sections { position: relative; margin-left: auto; }
 .ag-tick { font-size: 16px; }
 /* The weekday×hour heatmap has a compact viewBox; uncapped it scales ~2x on
    wide screens and dwarfs the rest of the page. */
