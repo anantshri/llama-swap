@@ -47,38 +47,44 @@ function escapeHtml(s) {
 }
 
 
-// ── sparkline helpers (#31 round 2) ────────────────────────────────────────
+// ── sparkline helpers ──────────────────────────────────────────────────────
 
-// sparkSVG renders a small line chart for a values series. The current value
-// is the label; `max` pins the scale (for memory/percent/temperature series).
-function sparkSVG(values, max, unit) {
+// sparkSVG renders a small line chart for a values series. `max` pins the
+// scale (for memory/percent/temperature series); 0 scales to the data.
+function sparkSVG(values, max) {
   if (!values || values.length < 2) return "";
   const W = 220;
   const H = 44;
   const peak = max > 0 ? max : Math.max(...values, 1);
   const step = W / (values.length - 1);
-  const pts = values
-    .map((v, i) => `${(i * step).toFixed(1)},${(H - 6 - (Math.min(v, peak) / peak) * (H - 12)).toFixed(1)}`)
-    .join(" ");
+  const y = (v) => (H - 6 - (Math.min(v, peak) / peak) * (H - 12)).toFixed(1);
+  const pts = values.map((v, i) => `${(i * step).toFixed(1)},${y(v)}`).join(" ");
   const last = values[values.length - 1];
-  // The current-value label (.fleet-spark-now) is added by sparkCard.
   return `
     <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" class="fleet-spark-svg">
       <polyline points="${pts}" fill="none" stroke="currentColor" stroke-width="1.5" class="fleet-spark-line"/>
-      <circle cx="${W}" cy="${(H - 6 - (Math.min(last, peak) / peak) * (H - 12)).toFixed(1)}" r="2.5" class="fleet-spark-dot"/>
+      <circle cx="${W}" cy="${y(last)}" r="2.5" class="fleet-spark-dot"/>
     </svg>`;
 }
 
-function sparkCard(title, values, max, unit, extraClass = "") {
-  if (!values || values.length === 0) return "";
-  // Peers on older builds report only their latest GPU reading; show the
-  // current value without a trend line instead of dropping the card.
-  const chart = sparkSVG(values, max, unit);
-  return `<div class="fleet-spark ${extraClass}"${chart ? "" : ` title="no trend history from this peer"`}>
-    <div class="fleet-spark-title">${escapeHtml(title)}</div>
-    ${chart}
-    <div class="fleet-spark-now">${escapeHtml(unit)}</div>
-  </div>`;
+// sparkAreaSVG is the fleet-tile chart: a line over a soft area fill with an
+// end dot, sparkDash-tile style. Fewer than 2 samples renders nothing.
+function sparkAreaSVG(values, max) {
+  if (!values || values.length < 2) return "";
+  const W = 220;
+  const H = 48;
+  const peak = max > 0 ? max : Math.max(...values, 1e-9);
+  const step = W / (values.length - 1);
+  const y = (v) => (H - 8 - (Math.min(v, peak) / peak) * (H - 18)).toFixed(1);
+  const pts = values.map((v, i) => `${(i * step).toFixed(1)},${y(v)}`).join(" ");
+  const area = `0,${H - 4} ${pts} ${(W).toFixed(1)},${H - 4}`;
+  const last = values[values.length - 1];
+  return `
+    <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" class="fleet-kpi-spark">
+      <polygon points="${area}" class="fleet-kpi-area"/>
+      <polyline points="${pts}" fill="none" stroke="currentColor" stroke-width="1.5" class="fleet-spark-line"/>
+      <circle cx="${W}" cy="${y(last)}" r="2.5" class="fleet-spark-dot"/>
+    </svg>`;
 }
 
 // perfSeries flattens the peer's /api/performance payload into chart series:
@@ -156,6 +162,21 @@ function peerGenSpeed(stats) {
     .find((v) => Number.isFinite(v) && v > 0) ?? null;
 }
 
+// metricRow renders one labeled hardware bar: label left, tiny trend
+// sparkline, value right, then a proportion bar in the metric's hue.
+// sparkValues may be null (no trend, e.g. disk) — the bar still renders.
+function metricRow(label, valueText, pct, sparkValues, sparkMax, hue, title) {
+  const width = Math.max(0, Math.min(pct ?? 0, 100));
+  return `<div class="fleet-metric fleet-metric--${hue}" title="${escapeHtml(title)}">
+    <div class="fleet-metric-head">
+      <span class="fleet-metric-label">${escapeHtml(label)}</span>
+      ${sparkSVG(sparkValues, sparkMax)}
+      <span class="fleet-metric-value">${escapeHtml(valueText)}</span>
+    </div>
+    <div class="fleet-bar"><div class="fleet-bar-fill" style="width:${width.toFixed(1)}%"></div></div>
+  </div>`;
+}
+
 // ── fleet KPI strip (#36) ──────────────────────────────────────────────────
 
 // KPI trend samples, one per poll round, kept at module level so revisiting
@@ -207,15 +228,13 @@ function kpiSeries(pick) {
   return kpiHistory.map(pick).filter((v) => v != null);
 }
 
-function kpiChip(label, value, series, max, title) {
-  // The trend needs two samples; the first round renders values only.
-  const spark = sparkSVG(series, max, "");
-  return `<div class="fleet-kpi"${title ? ` title="${escapeHtml(title)}"` : ""}>
-    <div class="fleet-kpi-head">
-      <span class="fleet-chip-value">${escapeHtml(value)}</span>
-      <span class="fleet-chip-label">${escapeHtml(label)}</span>
-    </div>
-    ${spark}
+// kpiChip renders a fleet tile: small uppercase label, big value with a
+// small unit suffix, and a soft area chart under it (sparkDash tile style).
+function kpiChip(label, value, unit, series, max, hue, title) {
+  return `<div class="fleet-kpi fleet-kpi--${hue}"${title ? ` title="${escapeHtml(title)}"` : ""}>
+    <div class="fleet-chip-label">${escapeHtml(label)}</div>
+    <div class="fleet-chip-value">${escapeHtml(value)}<span class="fleet-kpi-unit">${escapeHtml(unit)}</span></div>
+    ${sparkAreaSVG(series, max)}
   </div>`;
 }
 
@@ -229,23 +248,23 @@ function renderKpis(kpisEl, sample, liveCount) {
   }
   const chips = [];
   if (sample.temp != null) {
-    chips.push(kpiChip("FLEET GPU TEMP", Math.round(sample.temp) + "°C", kpiSeries((s) => s.temp), 100,
+    chips.push(kpiChip("FLEET GPU TEMP", String(Math.round(sample.temp)), "°C", kpiSeries((s) => s.temp), 100, "temp",
       "Average of live peers' latest GPU temperature"));
   }
   if (sample.util != null) {
-    chips.push(kpiChip("FLEET GPU UTIL", Math.round(sample.util) + "%", kpiSeries((s) => s.util), 100,
+    chips.push(kpiChip("FLEET GPU UTIL", String(Math.round(sample.util)), "%", kpiSeries((s) => s.util), 100, "util",
       "Average of live peers' latest GPU utilization"));
   }
   if (sample.memPct != null) {
-    chips.push(kpiChip("FLEET MEMORY", Math.round(sample.memPct * 100) + "%", kpiSeries((s) => s.memPct * 100), 100,
+    chips.push(kpiChip("FLEET MEMORY", String(Math.round(sample.memPct * 100)), "%", kpiSeries((s) => s.memPct * 100), 100, "mem",
       `${gb(sample.memUsed)} of ${gb(sample.memTotal)} across live peers`));
   }
   if (sample.vramPct != null) {
-    chips.push(kpiChip("FLEET VRAM", Math.round(sample.vramPct * 100) + "%", kpiSeries((s) => s.vramPct * 100), 100,
+    chips.push(kpiChip("FLEET VRAM", String(Math.round(sample.vramPct * 100)), "%", kpiSeries((s) => s.vramPct * 100), 100, "vram",
       `${gb(sample.vramUsed)} of ${gb(sample.vramTotal)} (unified-memory peers counted once)`));
   }
   if (sample.decode != null) {
-    chips.push(kpiChip("FLEET DECODE", sample.decode.toFixed(1) + " t/s", kpiSeries((s) => s.decode), 0,
+    chips.push(kpiChip("FLEET DECODE", sample.decode.toFixed(1), "t/s", kpiSeries((s) => s.decode), 0, "decode",
       "Average decode speed of live peers that report one"));
   }
   kpisEl.innerHTML = chips.join("");
@@ -587,44 +606,53 @@ export function FleetPage() {
               ${statBox(formatCompact(s.total_input_tokens ?? 0), "in tok", "Input tokens")}
               ${statBox(formatCompact(s.total_output_tokens ?? 0), "out tok", "Output tokens")}
               ${statBox(formatCompact(s.total_cache_tokens ?? 0), "cached", "Cached tokens")}
-              ${genSpeed ? statBox(genSpeed.toFixed(1), "t/s", "Decode speed") : ""}
             </div>`
           : p.status === "unreachable"
             ? `<div class="fleet-error">${escapeHtml(p.error || "unreachable")}</div>`
             : `<div class="fleet-error">not a llama-swap — no stats available</div>`;
 
-        // Hardware trend graphs + disk (live llama-swap peers only). GPU
-        // TEMP leads and spans the full row (fleet-spark--wide): five
-        // same-size cards would orphan one in the 2-column grid.
-        let graphs = "";
+        // Hardware metric bars (live peers): label left, value right, a
+        // proportion bar in the metric's hue, and the recent trend as a
+        // tiny inline sparkline. Unified-memory systems fold RAM + VRAM
+        // into one MEMORY bar; DISK closes the block when the peer
+        // reports its disk.
+        let metrics = "";
         if (p.status === "live" && ser) {
-          // Unified-memory systems: one wide memory card replaces the
-          // RAM + VRAM pair.
-          const tempLabel = ser.gpuTemp.length ? ser.gpuTemp[ser.gpuTemp.length - 1].toFixed(0) + "°C" : "";
-          const cpuLabel = ser.cpu.length ? ser.cpu[ser.cpu.length - 1].toFixed(0) + "%" : "";
-          const gpuLabel = ser.gpuUtil.length ? ser.gpuUtil[ser.gpuUtil.length - 1].toFixed(0) + "%" : "";
-          const ramLabel = ser.ramTotal ? `${gb(ser.ramUsed[ser.ramUsed.length - 1])} / ${gb(ser.ramTotal)}` : "";
-          const vramLabel = ser.vramTotal ? `${gb(ser.vramUsed[ser.vramUsed.length - 1])} / ${gb(ser.vramTotal)}` : "";
-          const sparkRows = (unified
-            ? [
-                sparkCard("GPU TEMP", ser.gpuTemp, 100, tempLabel, "fleet-spark--wide"),
-                sparkCard("CPU", ser.cpu, 100, cpuLabel),
-                sparkCard("GPU", ser.gpuUtil, 100, gpuLabel),
-                sparkCard("MEMORY (UNIFIED)", ser.ramUsed, ser.ramTotal ?? 0, ramLabel, "fleet-spark--wide"),
-              ]
-            : [
-                sparkCard("GPU TEMP", ser.gpuTemp, 100, tempLabel, "fleet-spark--wide"),
-                sparkCard("CPU", ser.cpu, 100, cpuLabel),
-                sparkCard("RAM", ser.ramUsed, ser.ramTotal ?? 0, ramLabel),
-                sparkCard("VRAM", ser.vramUsed, ser.vramTotal ?? 0, vramLabel),
-                sparkCard("GPU", ser.gpuUtil, 100, gpuLabel),
-              ]
-          ).join("");
-          graphs = `<div class="fleet-sparks">${sparkRows}</div>`;
-          if (ser.disk && ser.disk.total > 0) {
-            graphs += `<div class="fleet-disk">Disk: ${gb(ser.disk.free)} free of ${gb(ser.disk.total)}</div>`;
+          const temp = lastOf(ser.gpuTemp);
+          const cpu = lastOf(ser.cpu);
+          const gpuUtil = lastOf(ser.gpuUtil);
+          const ramUsed = lastOf(ser.ramUsed);
+          const vramUsed = lastOf(ser.vramUsed);
+          const tempHue = temp == null ? "temp" : temp >= TEMP_CRIT_C ? "crit" : temp >= TEMP_WARN_C ? "warn" : "temp";
+          const rows = [];
+          if (ser.ramTotal > 0) {
+            rows.push(metricRow("MEMORY", `${gb(ramUsed ?? 0)} / ${gb(ser.ramTotal)}`, ((ramUsed ?? 0) / ser.ramTotal) * 100, ser.ramUsed, ser.ramTotal, "mem", unified ? "Unified memory in use" : "System memory in use"));
           }
+          if (!unified && ser.vramTotal > 0) {
+            rows.push(metricRow("VRAM", `${gb(vramUsed ?? 0)} / ${gb(ser.vramTotal)}`, ((vramUsed ?? 0) / ser.vramTotal) * 100, ser.vramUsed, ser.vramTotal, "vram", "GPU memory in use"));
+          }
+          if (temp != null) {
+            rows.push(metricRow("GPU TEMP", `${Math.round(temp)}°C`, temp, ser.gpuTemp, 100, tempHue, "GPU temperature"));
+          }
+          if (gpuUtil != null) {
+            rows.push(metricRow("GPU", `${Math.round(gpuUtil)}%`, gpuUtil, ser.gpuUtil, 100, "util", "GPU utilization"));
+          }
+          if (cpu != null) {
+            rows.push(metricRow("CPU", `${Math.round(cpu)}%`, cpu, ser.cpu, 100, "cpu", "CPU utilization"));
+          }
+          if (ser.disk && ser.disk.total > 0) {
+            rows.push(metricRow("DISK", `${gb(ser.disk.free)} free`, (ser.disk.free / ser.disk.total) * 100, null, 0, "disk", "Disk space free"));
+          }
+          metrics = `<div class="fleet-metrics">${rows.join("")}</div>`;
         }
+
+        // Decode headline: the peer's big number, sparkDash-style.
+        const decode = p.status === "live" && genSpeed != null
+          ? `<div class="fleet-decode">
+              <div class="fleet-decode-num">${escapeHtml(genSpeed.toFixed(1))}<span class="fleet-decode-unit">tok/s</span></div>
+              <div class="fleet-chip-label">Decode</div>
+            </div>`
+          : "";
 
         // Loaded models with their process state. Each chip drills into the
         // peer's request history (#36); the peer-local model id matches the
@@ -641,16 +669,17 @@ export function FleetPage() {
         return `
           <div class="card fleet-peer fleet-peer--${p.status}">
             <div class="fleet-peer-head">
-              <span class="fleet-status fleet-status--${p.status}" title="${escapeHtml(p.status)}">${STATUS_LABEL[p.status] || escapeHtml(p.status)}</span>
+              <span class="fleet-dot fleet-dot--${p.status}" title="${escapeHtml(p.status)}"></span>
               ${p.url
                 ? `<a class="fleet-id" href="${escapeHtml(p.url)}" target="_blank" rel="noopener noreferrer" title="Open ${escapeHtml(p.id)}'s dashboard (${escapeHtml(p.url)})">${escapeHtml(p.id)}</a>`
                 : `<span class="fleet-id">${escapeHtml(p.id)}</span>`}
+              <span class="fleet-status fleet-status--${p.status}" title="${escapeHtml(p.status)}">${STATUS_LABEL[p.status] || escapeHtml(p.status)}</span>
               ${p.version ? `<span class="fleet-version">${escapeHtml(p.version)}</span>` : ""}
               <a class="fleet-activity-link" href="#/activity?peer=${encodeURIComponent(p.id)}" title="View this peer's request history">Activity</a>
             </div>
             ${detail}
-            ${graphs}
-            ${loadedLine}
+            ${metrics}
+            ${(decode || loadedLine) ? `<div class="fleet-foot">${decode}${loadedLine}</div>` : ""}
             ${gpu ? `<div class="fleet-gpu">${gpu}</div>` : ""}
             ${catalog}
             ${modelList}

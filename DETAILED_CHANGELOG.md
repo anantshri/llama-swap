@@ -5,6 +5,58 @@ High-level summaries live in [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
+## 2026-12-24 — Fleet UI redesign (sparkDash visual language)
+
+**Request.** The fleet page read as a mess next to sparkDash's
+screenshot: bordered boxes nested in cards, sparkline charts with
+disconnected value text, one blue hue for everything, stacked text
+lines (Disk / Loaded / GPU / catalog / models).
+
+**What sparkDash does differently (from its screenshot):** labeled
+metric bars (label left, value right, colored proportion bar), big
+bold numerals for headline stats, small uppercase gray labels, one hue
+per quantity reused everywhere, whitespace + hairlines instead of
+boxes-in-boxes, and a tinted model pill footer.
+
+**Change.**
+
+- Peer cards rebuilt: status dot + name + status pill in the header
+  (version right-aligned, hairline under), borderless count pairs
+  (req / in tok / out tok / cached), then labeled metric bars —
+  MEMORY, VRAM, GPU TEMP, GPU, CPU, DISK (memory first, sparkDash
+  order; unified-memory systems fold RAM+VRAM; DISK only when
+  reported). Each bar row: label, 72px inline trend sparkline, value,
+  5px proportion bar in the metric's hue. Temperature shifts
+  amber → red at the 90 °C critical threshold.
+- Decode headline: big amber numeral + tok/s in a hairline-topped
+  footer next to the loaded-model pills; configured models stay gray
+  pills; GPU names and catalog drop to small muted lines.
+- Fleet KPI tiles: small uppercase label, 1.6rem value with unit
+  suffix, soft area chart (polygon fill at 14% opacity — no SVG
+  gradient-id juggling), in a responsive auto-fit tile grid.
+- Metric hues as CSS custom properties on `.page-fleet`, reused by
+  bars, sparklines and tiles; everything is theme-variable based so
+  light and dark both read clean (screenshots taken in both).
+- `scripts/dev/fleet-screenshot.py`: playwright helper that mocks
+  `/api/fleet*` and screenshots the page (any theme) — how the before/
+  after images for this entry were produced.
+
+**Tests.** Selftest hardware assertions rewritten for the metric-bar
+markup (row order, values, bar widths, hues, sparkline presence;
+sparse single-tick peers keep bars without sparklines; unified peers
+have no VRAM row; box-a without a models array has no decode headline,
+hot-box's 92 °C bar goes critical). Count-box, KPI-tile, findings,
+history and drill-down assertions unchanged where markup survived.
+191/191 on a freshly built server; semgrep/gitleaks clean; Go suite
+untouched by this change.
+
+**Command gotcha.** The binary embeds `ui_dist/` — after any UI edit,
+`go build` before `ui-selftest`/screenshots, and verify the served
+fleet.js actually contains the new markers. A stale server on 8081
+faked one green run earlier in this branch.
+
+---
+
 ## 2026-12-24 — Peer dashboard links on fleet cards
 
 **Request.** Clicking a peer's name on /fleet should open the peer's

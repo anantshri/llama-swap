@@ -11,15 +11,21 @@ Long-form entries with full context live in
 ## [Unreleased]
 
 ### Changed
+- **Fleet tab redesign** (sparkDash-inspired): peer cards now use
+  labeled metric bars (label + value + hue-coded proportion bar +
+  inline trend sparkline) instead of bordered sparkline boxes; a big
+  decode headline with loaded-model pills in a card footer; status
+  dot + name in the header with right-aligned version; borderless
+  count pairs; one hue per quantity (memory sky, VRAM teal, temp
+  amber — turning red at critical, GPU purple, CPU slate, disk green)
+  reused across bars, sparklines and tiles. Fleet KPI tiles got the
+  same treatment: big value with unit suffix over a soft area chart.
+  All theme-variable based, so light and dark stay cohesive.
 - **Peer names open the peer dashboard**: on the fleet tab, clicking a
   peer's name opens its dashboard URL in a new tab. `/api/fleet` now
   includes each peer's URL (operator grant only; embedded
   `user:pass@` credentials are stripped — API keys are still never
   sent to the browser).
-- **Fleet per-peer stats as count boxes**: the text run on each peer
-  card ("6.2k requests 43.7M in 2.1M out …") is now a row of small
-  bordered boxes — value over a tiny uppercase label (`req`, `in tok`,
-  `out tok`, `cached`, `t/s`).
 ### Added
 - **Dummy tool-call seeder** (`scripts/dev/seed-tool-stats.py`):
   inserts plausible `/v1/chat/completions` activity rows and

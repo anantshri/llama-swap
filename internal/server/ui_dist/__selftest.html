@@ -1143,51 +1143,69 @@
             expect(page.el.textContent).toContain("not a llama-swap");
             expect(page.el.textContent).toContain("refused");
           });
-          await atest("fleet hardware graphs, disk and loaded models render", () => {
+          await atest("fleet hardware metric bars render", () => {
             const liveCard = [...page.el.querySelectorAll(".fleet-peer")][0];
-            expect(liveCard.querySelectorAll(".fleet-spark").length).toBe(5);
-            // GPU TEMP leads as a full-row card on a 0-100°C scale: tick
-            // values are averaged across the GPUs that report a temp
-            // ((62+70)/2 = 66) and temp_c of 0 counts as unreported.
-            const tempCard = liveCard.querySelector(".fleet-spark--wide");
-            expect(tempCard).toBe(liveCard.querySelectorAll(".fleet-spark")[0]);
-            expect(tempCard.querySelector(".fleet-spark-title").textContent).toBe("GPU TEMP");
-            expect(tempCard.querySelector(".fleet-spark-now").textContent).toBe("66°C");
-            expect(liveCard.querySelectorAll(".fleet-spark")[1].querySelector(".fleet-spark-now").textContent).toContain("%");
-            expect(liveCard.querySelectorAll(".fleet-spark")[4].querySelector(".fleet-spark-now").textContent).toBe("55%");
-            expect(liveCard.textContent).toContain("Disk:");
-            expect(liveCard.textContent).toContain("100.0 GB free");
+            const rows = [...liveCard.querySelectorAll(".fleet-metric")].map((r) => [
+              r.querySelector(".fleet-metric-label").textContent,
+              r.querySelector(".fleet-metric-value").textContent,
+              r.querySelector(".fleet-bar-fill").style.width,
+              r.querySelector(".fleet-spark-svg") ? "spark" : "-",
+            ]);
+            // discrete peer: MEMORY, VRAM, GPU TEMP, GPU, CPU, DISK — bars
+            // are percent of scale; temp is averaged over reporting GPUs
+            // ((62+70)/2 = 66) and temp_c 0 counts as unreported
+            expect(rows).toEqual([
+              ["MEMORY", "6.0 GB / 16.0 GB", "37.5%", "spark"],
+              ["VRAM", "6.0 GB / 48.0 GB", "12.5%", "spark"],
+              ["GPU TEMP", "66°C", "66%", "spark"],
+              ["GPU", "55%", "55%", "spark"],
+              ["CPU", "60%", "60%", "spark"],
+              ["DISK", "100.0 GB free", "20%", "-"],
+            ]);
+            // one hue per quantity: memory sky, vram teal, temp amber at
+            // 66°C (ok), utilization purple, disk green
+            expect(liveCard.querySelectorAll(".fleet-metric--mem").length).toBe(1);
+            expect(liveCard.querySelectorAll(".fleet-metric--vram").length).toBe(1);
+            expect(liveCard.querySelectorAll(".fleet-metric--temp").length).toBe(1);
+            expect(liveCard.querySelectorAll(".fleet-metric--util").length).toBe(1);
+            expect(liveCard.querySelectorAll(".fleet-metric--disk").length).toBe(1);
             expect(liveCard.querySelector(".fleet-loaded-model").textContent).toBe("model_a");
-            // A peer whose gpu/sys history is a single tick (older build)
-            // still gets current-value cards — just without trend lines.
+            // box-a reports no per-model speed: no decode headline here
+            // (hot-box's 30.0 t/s headline is asserted in the count-boxes test)
+            expect(liveCard.querySelector(".fleet-decode-num")).toBeNull();
+          });
+          await atest("sparse and unified peers render their metric variants", () => {
+            // A peer whose history is a single tick (older build) still
+            // gets bars — just without trend sparklines.
             const sparse = [...page.el.querySelectorAll(".fleet-peer")][1];
             expect(sparse.querySelector(".fleet-id").textContent).toBe("mini-box");
-            expect(sparse.querySelectorAll(".fleet-spark").length).toBe(5);
-            expect(sparse.querySelector(".fleet-spark-line")).toBeNull();
-            const sparseCards = [...sparse.querySelectorAll(".fleet-spark")].map((c) => [
-              c.querySelector(".fleet-spark-title").textContent,
-              c.querySelector(".fleet-spark-now").textContent,
+            const sparseRows = [...sparse.querySelectorAll(".fleet-metric")].map((r) => [
+              r.querySelector(".fleet-metric-label").textContent,
+              r.querySelector(".fleet-metric-value").textContent,
+              r.querySelector(".fleet-spark-svg") ? "spark" : "-",
             ]);
-            expect(sparseCards).toEqual([
-              ["GPU TEMP", "51°C"], ["CPU", "33%"], ["RAM", "4.0 GB / 16.0 GB"], ["VRAM", "1.0 GB / 8.0 GB"], ["GPU", "40%"],
+            expect(sparseRows).toEqual([
+              ["MEMORY", "4.0 GB / 16.0 GB", "-"],
+              ["VRAM", "1.0 GB / 8.0 GB", "-"],
+              ["GPU TEMP", "51°C", "-"],
+              ["GPU", "40%", "-"],
+              ["CPU", "33%", "-"],
+              ["DISK", "50.0 GB free", "-"],
             ]);
-          });
-          await atest("unified-memory peers merge RAM and VRAM into one card", () => {
-            // GB10-style: GPU total == system total -> RAM + VRAM collapse
-            // into a single wide MEMORY (UNIFIED) card; the grid stays even
-            // (TEMP spans row 1, CPU|GPU row 2, MEM row 3).
+            // GB10-style unified memory: RAM + VRAM collapse into one
+            // MEMORY bar, no VRAM row anywhere on the card
             const unified = [...page.el.querySelectorAll(".fleet-peer")][2];
             expect(unified.querySelector(".fleet-id").textContent).toBe("spark-box");
-            const cards = [...unified.querySelectorAll(".fleet-spark")].map((c) => [
-              c.querySelector(".fleet-spark-title").textContent,
-              c.classList.contains("fleet-spark--wide"),
-              c.querySelector(".fleet-spark-now").textContent,
+            const unifiedRows = [...unified.querySelectorAll(".fleet-metric")].map((r) => [
+              r.querySelector(".fleet-metric-label").textContent,
+              r.querySelector(".fleet-metric-value").textContent,
             ]);
-            expect(cards).toEqual([
-              ["GPU TEMP", true, "50°C"],
-              ["CPU", false, "60%"],
-              ["GPU", false, "75%"],
-              ["MEMORY (UNIFIED)", true, "58.6 GB / 128.0 GB"],
+            expect(unifiedRows).toEqual([
+              ["MEMORY", "58.6 GB / 128.0 GB"],
+              ["GPU TEMP", "50°C"],
+              ["GPU", "75%"],
+              ["CPU", "60%"],
+              ["DISK", "869.1 GB free"],
             ]);
             expect(unified.textContent).notToContain("VRAM");
           });
@@ -1204,7 +1222,7 @@
               ["FLEET GPU UTIL", "50%"], // (55+40+75+30)/4
               ["FLEET MEMORY", "48%"], // 85740/180224 MB, pool-based
               ["FLEET VRAM", "27%"], // 22168/81920 MB, unified peers excluded
-              ["FLEET DECODE", "30.0 t/s"], // only hot-box reports a speed
+              ["FLEET DECODE", "30.0t/s"], // only hot-box reports a speed; unit span butts against the number
             ]);
             expect(kpis.querySelector(".fleet-spark-line")).toBeNull();
             // A second poll round draws the trend lines.
@@ -1274,12 +1292,13 @@
             ]);
             // box-a reports no per-model speed, so no t/s box
             expect(boxes).toEqual([["42", "req"], ["100", "in tok"], ["200", "out tok"], ["5", "cached"]]);
-            // hot-box reports avg_gen_speed: five boxes, t/s last
+            // hot-box reports avg_gen_speed: it becomes the decode
+            // headline instead of a fifth box
             const hot = [...page.el.querySelectorAll(".fleet-peer")][3];
-            expect(hot.querySelectorAll(".fleet-stat").length).toBe(5);
-            const speed = hot.querySelectorAll(".fleet-stat")[4];
-            expect(speed.querySelector(".fleet-stat-value").textContent).toBe("30.0");
-            expect(speed.querySelector(".fleet-stat-label").textContent).toBe("t/s");
+            expect(hot.querySelectorAll(".fleet-stat").length).toBe(4);
+            expect(hot.querySelector(".fleet-decode-num").textContent).toContain("30.0");
+            // a 92°C reading turns hot-box's temp bar critical red
+            expect(hot.querySelectorAll(".fleet-metric--crit").length).toBe(1);
           });
           await atest("fleet history card renders band charts for the selected window", async () => {
             const settleBands = async () => {
