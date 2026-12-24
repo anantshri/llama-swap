@@ -77,6 +77,7 @@ type ActivityLogEntry struct {
 type ActivityFilter struct {
 	Models     []string       // model IN (...); blank entries are ignored, empty matches all models
 	ModelScope []string       // same filter using qualified peer model IDs
+	PeerID     string         // literal peer_id match; empty matches every peer
 	Start      time.Time      // inclusive lower bound on Timestamp; zero is unbounded
 	End        time.Time      // inclusive upper bound on Timestamp; zero is unbounded
 	BucketZone *time.Location // graph bucket alignment; nil uses UTC
@@ -209,10 +210,14 @@ type ActivityStatsQuery struct {
 
 // ActivityStats are aggregate totals and speed histograms over activity rows.
 type ActivityStats struct {
-	TotalRequests       int            `json:"total_requests"`
-	TotalInputTokens    int            `json:"total_input_tokens"`
-	TotalOutputTokens   int            `json:"total_output_tokens"`
-	TotalCacheTokens    int            `json:"total_cache_tokens"`
+	TotalRequests     int `json:"total_requests"`
+	TotalInputTokens  int `json:"total_input_tokens"`
+	TotalOutputTokens int `json:"total_output_tokens"`
+	TotalCacheTokens  int `json:"total_cache_tokens"`
+	// TotalHTTPError counts rows with a >=400 response status (issue #36:
+	// the fleet's totals strip shows the fleet's error count). Zero for
+	// peers on builds that predate the field.
+	TotalHTTPError      int64          `json:"total_http_errors"`
 	PromptHistogram     *HistogramData `json:"prompt_histogram"`
 	GenerationHistogram *HistogramData `json:"gen_histogram"`
 

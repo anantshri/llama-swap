@@ -280,7 +280,7 @@ func TestActivity_RecordedModelsMatchesFullScan(t *testing.T) {
 		}
 	}
 
-	got, err := st.activity.activityRecordedModels(ctx)
+	got, err := st.activity.activityRecordedModels(ctx, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,5 +305,19 @@ func TestActivity_RecordedModelsMatchesFullScan(t *testing.T) {
 	}
 	if len(want) != 6 {
 		t.Fatalf("full scan found %v, want 6 models", want)
+	}
+
+	// A peer scope limits the catalog to that peer's pairs: bare "a" and
+	// the literally-named "p1/a" both qualify to "p1/a" on p1 (the FQN
+	// never double-prefixes), so they collapse into one entry.
+	scoped, err := st.activity.activityRecordedModels(ctx, "p1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantScoped := []store.RecordedActivityModel{
+		{ID: "p1/a", PeerID: "p1"},
+	}
+	if !slices.Equal(scoped, wantScoped) {
+		t.Fatalf("p1 recorded models = %v, want %v", scoped, wantScoped)
 	}
 }

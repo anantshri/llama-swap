@@ -59,6 +59,8 @@
       import { LogPanel } from "/ui/js/components/logPanel.js";
       import { StatsPage } from "/ui/js/pages/stats.js";
       import { FleetPage } from "/ui/js/pages/fleet.js";
+      import { ActivityPage } from "/ui/js/pages/activity.js";
+      import { initBackToTop } from "/ui/js/components/backToTop.js";
       import { ActivityTable } from "/ui/js/components/activityTable.js";
       import { ActivityGraphs } from "/ui/js/components/activityGraphs.js";
       import { observable } from "/ui/js/store.js";
@@ -980,6 +982,19 @@
             expect(page.el.querySelector("[data-inactive-count]").textContent).toContain("(1)");
             expect(page.el.querySelector("[data-inactive-wrap]").style.display).toBe("");
           });
+          await atest("stats page layout: summary first, graphs, section nav", () => {
+            const graphsMount = page.el.querySelector("[data-graphs]");
+            expect(graphsMount.querySelector(".activity-graphs")).toBeTruthy();
+            // overview summary leads; graphs follow it
+            const summary = page.el.querySelector("[data-summary]");
+            expect(!!(summary.compareDocumentPosition(graphsMount) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+            // section nav jumps: four buttons wired to real element ids
+            const navTargets = [...page.el.querySelectorAll("[data-nav-target]")].map((b) => b.getAttribute("data-nav-target"));
+            expect(navTargets).toEqual(["stats-overview", "stats-graphs", "stats-models", "stats-tools"]);
+            for (const id of navTargets) {
+              expect(document.getElementById(id) !== null).toBe(true);
+            }
+          });
           page.destroy();
           page.el.remove();
           window.fetch = realFetch;
@@ -1039,11 +1054,24 @@
         {
           const realFetch = window.fetch;
           window.fetch = function (url) {
+            if (String(url).includes("/api/fleet/history")) {
+              // two peers over three 1-minute buckets plus a dead probe
+              const mk = (id, rows) => ({ id, samples: rows.map(([ts, live, temp, util, mem, vram, decode, req, err]) => (
+                { ts, live, temp_c: temp, gpu_util: util, mem_pct: mem, vram_pct: vram, decode_tps: decode, req_per_min: req, err_per_min: err } )) });
+              return Promise.resolve(new Response(JSON.stringify({
+                start: 1000, end: 1180, bucket_seconds: 60,
+                peers: [
+                  mk("box-a", [[1000, true, 60, 10, 50, 25, 20, 10, 0], [1060, true, 62, 20, 50, 25, 22, 12, 1], [1120, true, 64, 30, 50, 25, 24, 14, 0], [1180, false, 0, 0, 0, 0, 0, 0, 0]]),
+                  mk("mini-box", [[1000, true, 50, 40, 30, 20, 10, 5, 1], [1060, true, 52, 40, 30, 20, 10, 6, 1], [1120, true, 54, 40, 30, 20, 10, 7, 0]]),
+                ],
+              }), { status: 200 }));
+            }
             if (String(url).includes("/api/fleet")) {
               return Promise.resolve(new Response(JSON.stringify({
                 fetched_at: "2026-12-22T00:00:00Z",
                 peers: [
                   { id: "box-a", status: "live", kind: "llama-swap", version: "v1.2.3 (abcdef1)",
+                    url: "http://10.0.0.12:8080",
                     models: ["model_a", "model_b"],
                     performance: { enabled: true,
                       sys_stats: [
@@ -1057,9 +1085,54 @@
                         { timestamp: "2026-01-01T00:00:10Z", gpu_util_pct: 45, mem_used_mb: 2048, mem_total_mb: 24576, temp_c: 70 },
                       ] },
                     loaded_models: [{ model: "model_a", state: "loaded" }],
-                    stats: { total_requests: 42, total_input_tokens: 100, total_output_tokens: 200, total_cache_tokens: 5 } },
+                    stats: { total_requests: 42, total_input_tokens: 100, total_output_tokens: 200, total_cache_tokens: 5, total_http_errors: 2 } },
+                  // single-tick history (older peer build): current values
+                  // still render as cards, without trend lines
+                  { id: "mini-box", status: "live", kind: "llama-swap", version: "v1.2.0",
+                    models: ["tiny"],
+                    performance: { enabled: true,
+                      sys_stats: [
+                        { timestamp: "2026-01-01T00:00:00Z", cpu_util_per_core: [33], mem_total_mb: 16384, mem_used_mb: 4096, disk_total_mb: 256000, disk_free_mb: 51200 },
+                      ],
+                      gpu_stats: [
+                        { timestamp: "2026-01-01T00:00:00Z", gpu_util_pct: 40, mem_used_mb: 1024, mem_total_mb: 8192, temp_c: 51 },
+                      ] },
+                    loaded_models: [],
+                    stats: { total_requests: 3, total_input_tokens: 10, total_output_tokens: 20, total_cache_tokens: 0 } },
+                  // unified-memory system (GB10-style): GPU total == system
+                  // total -> one MEMORY (UNIFIED) card replaces RAM + VRAM
+                  { id: "spark-box", status: "live", kind: "llama-swap", version: "v1.2.3 (abcdef1)",
+                    models: ["gb10-model"],
+                    performance: { enabled: true,
+                      sys_stats: [
+                        { timestamp: "2026-01-01T00:00:00Z", cpu_util_per_core: [20], mem_total_mb: 131072, mem_used_mb: 40000, disk_total_mb: 1024000, disk_free_mb: 900000 },
+                        { timestamp: "2026-01-01T00:00:10Z", cpu_util_per_core: [60], mem_total_mb: 131072, mem_used_mb: 60000, disk_total_mb: 1024000, disk_free_mb: 890000 },
+                      ],
+                      gpu_stats: [
+                        { timestamp: "2026-01-01T00:00:00Z", gpu_util_pct: 15, mem_used_mb: 40000, mem_total_mb: 131072, temp_c: 44 },
+                        { timestamp: "2026-01-01T00:00:10Z", gpu_util_pct: 75, mem_used_mb: 60000, mem_total_mb: 131072, temp_c: 50 },
+                      ] },
+                    loaded_models: [],
+                    stats: { total_requests: 1, total_input_tokens: 5, total_output_tokens: 10, total_cache_tokens: 0 } },
+                  // unhealthy peer (#36 findings): hot GPU, tight RAM, nearly
+                  // full disk, several loaded models, a catalog error
+                  { id: "hot-box", status: "live", kind: "llama-swap", version: "v1.2.3 (abcdef1)",
+                    models: ["big", "bigger"],
+                    catalog: { source: "peer", available: 2, lastError: "stale catalog" },
+                    performance: { enabled: true,
+                      sys_stats: [
+                        { timestamp: "2026-01-01T00:00:00Z", cpu_util_per_core: [80], mem_total_mb: 16384, mem_used_mb: 15000, disk_total_mb: 512000, disk_free_mb: 25000 },
+                        { timestamp: "2026-01-01T00:00:10Z", cpu_util_per_core: [90], mem_total_mb: 16384, mem_used_mb: 15500, disk_total_mb: 512000, disk_free_mb: 20000 },
+                      ],
+                      gpu_stats: [
+                        { timestamp: "2026-01-01T00:00:00Z", gpu_util_pct: 20, mem_used_mb: 14000, mem_total_mb: 24576, temp_c: 88 },
+                        { timestamp: "2026-01-01T00:00:10Z", gpu_util_pct: 30, mem_used_mb: 15000, mem_total_mb: 24576, temp_c: 92 },
+                      ] },
+                    loaded_models: [{ model: "big", state: "loaded" }, { model: "bigger", state: "loaded" }],
+                    stats: { total_requests: 7, total_input_tokens: 1, total_output_tokens: 2, total_cache_tokens: 0, total_http_errors: 5,
+                      models: [{ model: "big", avg_gen_speed: 30 }] } },
                   { id: "box-b", status: "upstream", models: ["relay/model"] },
-                  { id: "box-c", status: "unreachable", error: "dial tcp: refused" },
+                  { id: "box-c", status: "unreachable", error: "dial tcp: refused", url: "http://10.0.0.40:8080" },
                 ],
               }), { status: 200 }));
             }
@@ -1075,33 +1148,268 @@
           await settle();
           await atest("fleet cards, totals and statuses render", () => {
             const cards = [...page.el.querySelectorAll(".fleet-peer")];
-            expect(cards.length).toBe(3);
+            expect(cards.length).toBe(6);
             expect(page.el.querySelector(".fleet-status--live").textContent).toBe("Live");
-            expect([...page.el.querySelectorAll(".fleet-id")].map((el) => el.textContent)).toEqual(["box-a", "box-b", "box-c"]);
-            expect(page.el.querySelector("[data-totals]").textContent).toContain("1/3");
-            expect(page.el.querySelector("[data-totals]").textContent).toContain("42");
+            expect([...page.el.querySelectorAll(".fleet-id")].map((el) => el.textContent)).toEqual(["box-a", "mini-box", "spark-box", "hot-box", "box-b", "box-c"]);
+            expect(page.el.querySelector("[data-totals]").textContent).toContain("4/6");
+            expect(page.el.querySelector("[data-totals]").textContent).toContain("53");
             expect(page.el.textContent).toContain("model_a");
             expect(page.el.textContent).toContain("not a llama-swap");
             expect(page.el.textContent).toContain("refused");
           });
-          await atest("fleet hardware graphs, disk and loaded models render", () => {
+          await atest("fleet hardware metric bars render", () => {
             const liveCard = [...page.el.querySelectorAll(".fleet-peer")][0];
-            expect(liveCard.querySelectorAll(".fleet-spark").length).toBe(5);
-            // GPU TEMP leads as a full-row card on a 0-100°C scale: tick
-            // values are averaged across the GPUs that report a temp
-            // ((62+70)/2 = 66) and temp_c of 0 counts as unreported.
-            const tempCard = liveCard.querySelector(".fleet-spark--wide");
-            expect(tempCard).toBe(liveCard.querySelectorAll(".fleet-spark")[0]);
-            expect(tempCard.querySelector(".fleet-spark-title").textContent).toBe("GPU TEMP");
-            expect(tempCard.querySelector(".fleet-spark-now").textContent).toBe("66°C");
-            expect(liveCard.querySelectorAll(".fleet-spark")[1].querySelector(".fleet-spark-now").textContent).toContain("%");
-            expect(liveCard.querySelectorAll(".fleet-spark")[4].querySelector(".fleet-spark-now").textContent).toBe("55%");
-            expect(liveCard.textContent).toContain("Disk:");
-            expect(liveCard.textContent).toContain("100.0 GB free");
+            const rows = [...liveCard.querySelectorAll(".fleet-metric")].map((r) => [
+              r.querySelector(".fleet-metric-label").textContent,
+              r.querySelector(".fleet-metric-value").textContent,
+              r.querySelector(".fleet-bar-fill").style.width,
+              r.querySelector(".fleet-spark-svg") ? "spark" : "-",
+            ]);
+            // discrete peer: MEMORY, VRAM, GPU TEMP, GPU, CPU, DISK — bars
+            // are percent of scale; temp is averaged over reporting GPUs
+            // ((62+70)/2 = 66) and temp_c 0 counts as unreported
+            expect(rows).toEqual([
+              ["MEMORY", "6.0 GB / 16.0 GB", "37.5%", "spark"],
+              ["VRAM", "6.0 GB / 48.0 GB", "12.5%", "spark"],
+              ["GPU TEMP", "66°C", "66%", "spark"],
+              ["GPU", "55%", "55%", "spark"],
+              ["CPU", "60%", "60%", "spark"],
+              ["DISK", "100.0 GB free", "20%", "-"],
+            ]);
+            // one hue per quantity: memory sky, vram teal, temp amber at
+            // 66°C (ok), utilization purple, disk green
+            expect(liveCard.querySelectorAll(".fleet-metric--mem").length).toBe(1);
+            expect(liveCard.querySelectorAll(".fleet-metric--vram").length).toBe(1);
+            expect(liveCard.querySelectorAll(".fleet-metric--temp").length).toBe(1);
+            expect(liveCard.querySelectorAll(".fleet-metric--util").length).toBe(1);
+            expect(liveCard.querySelectorAll(".fleet-metric--disk").length).toBe(1);
             expect(liveCard.querySelector(".fleet-loaded-model").textContent).toBe("model_a");
+            // box-a reports no per-model speed: no decode headline here
+            // (hot-box's 30.0 t/s headline is asserted in the count-boxes test)
+            expect(liveCard.querySelector(".fleet-decode-num")).toBeNull();
+          });
+          await atest("sparse and unified peers render their metric variants", () => {
+            // A peer whose history is a single tick (older build) still
+            // gets bars — just without trend sparklines.
+            const sparse = [...page.el.querySelectorAll(".fleet-peer")][1];
+            expect(sparse.querySelector(".fleet-id").textContent).toBe("mini-box");
+            const sparseRows = [...sparse.querySelectorAll(".fleet-metric")].map((r) => [
+              r.querySelector(".fleet-metric-label").textContent,
+              r.querySelector(".fleet-metric-value").textContent,
+              r.querySelector(".fleet-spark-svg") ? "spark" : "-",
+            ]);
+            expect(sparseRows).toEqual([
+              ["MEMORY", "4.0 GB / 16.0 GB", "-"],
+              ["VRAM", "1.0 GB / 8.0 GB", "-"],
+              ["GPU TEMP", "51°C", "-"],
+              ["GPU", "40%", "-"],
+              ["CPU", "33%", "-"],
+              ["DISK", "50.0 GB free", "-"],
+            ]);
+            // GB10-style unified memory: RAM + VRAM collapse into one
+            // MEMORY bar, no VRAM row anywhere on the card
+            const unified = [...page.el.querySelectorAll(".fleet-peer")][2];
+            expect(unified.querySelector(".fleet-id").textContent).toBe("spark-box");
+            const unifiedRows = [...unified.querySelectorAll(".fleet-metric")].map((r) => [
+              r.querySelector(".fleet-metric-label").textContent,
+              r.querySelector(".fleet-metric-value").textContent,
+            ]);
+            expect(unifiedRows).toEqual([
+              ["MEMORY", "58.6 GB / 128.0 GB"],
+              ["GPU TEMP", "50°C"],
+              ["GPU", "75%"],
+              ["CPU", "60%"],
+              ["DISK", "869.1 GB free"],
+            ]);
+            expect(unified.textContent).notToContain("VRAM");
+          });
+          await atest("fleet KPI strip averages live peers with trend lines", async () => {
+            // First round: values only (a trend needs two samples).
+            const kpis = page.el.querySelector("[data-kpis]");
+            expect(kpis.style.display).toBe("");
+            const texts = [...kpis.querySelectorAll(".fleet-kpi")].map((k) => [
+              k.querySelector(".fleet-chip-label").textContent,
+              k.querySelector(".fleet-chip-value").textContent,
+            ]);
+            expect(texts).toEqual([
+              ["FLEET GPU TEMP", "65°C"], // (66+51+50+92)/4
+              ["FLEET GPU UTIL", "50%"], // (55+40+75+30)/4
+              ["FLEET MEMORY", "48%"], // 85740/180224 MB, pool-based
+              ["FLEET VRAM", "27%"], // 22168/81920 MB, unified peers excluded
+              ["FLEET DECODE", "30.0t/s"], // only hot-box reports a speed; unit span butts against the number
+            ]);
+            expect(kpis.querySelector(".fleet-spark-line")).toBeNull();
+            // A second poll round draws the trend lines.
+            await page.refresh();
+            expect(kpis.querySelectorAll(".fleet-spark-line").length).toBe(5);
+            // percent ratios plot on the 0-100 scale, not flattened onto
+            // the baseline (regression guard for the trend-scale bug)
+            const memKpi = [...kpis.querySelectorAll(".fleet-kpi")].find((k) => k.querySelector(".fleet-chip-label").textContent === "FLEET MEMORY");
+            expect(memKpi.querySelector(".fleet-spark-line").getAttribute("points")).notToContain(",38");
+          });
+          await atest("fleet findings flag hot, full and unreachable peers", () => {
+            const findings = [...page.el.querySelectorAll(".fleet-finding")].map((f) => [
+              f.classList.contains("fleet-finding--critical") ? "critical" : "warn",
+              f.textContent,
+              f.getAttribute("href"),
+            ]);
+            // findings render in peer order: hot-box's five first, then
+            // box-c (last peer in the payload)
+            expect(findings).toEqual([
+              ["critical", "hot-box: GPU temp 92°C", "#/activity?peer=hot-box"],
+              ["warn", "hot-box: RAM 95% used", "#/activity?peer=hot-box"],
+              ["critical", "hot-box: disk 4% free", "#/activity?peer=hot-box"],
+              ["warn", "hot-box: 2 models loaded", "#/activity?peer=hot-box"],
+              ["warn", "hot-box: catalog error", "#/activity?peer=hot-box"],
+              ["critical", "box-c: unreachable", "#/activity?peer=box-c"],
+            ]);
+            // details ride on the title attribute
+            expect([...page.el.querySelectorAll(".fleet-finding")].find((f) => f.textContent.includes("unreachable")).title).toContain("refused");
+            expect([...page.el.querySelectorAll(".fleet-finding")].find((f) => f.textContent.includes("catalog")).title).toBe("stale catalog");
+          });
+          await atest("fleet cards link into peer activity (#36 drill-down)", () => {
+            const liveCard = [...page.el.querySelectorAll(".fleet-peer")][0];
+            const link = liveCard.querySelector(".fleet-activity-link");
+            expect(link.getAttribute("href")).toBe("#/activity?peer=box-a");
+            // loaded-model chips pin the model too
+            expect(liveCard.querySelector(".fleet-loaded-model").getAttribute("href")).toBe("#/activity?peer=box-a&model=model_a");
+          });
+          await atest("peer names open the peer dashboard in a new tab", () => {
+            const liveCard = [...page.el.querySelectorAll(".fleet-peer")][0];
+            const nameLink = liveCard.querySelector("a.fleet-id");
+            expect(nameLink.getAttribute("href")).toBe("http://10.0.0.12:8080");
+            expect(nameLink.getAttribute("target")).toBe("_blank");
+            expect(nameLink.getAttribute("rel")).toBe("noopener noreferrer");
+            expect(nameLink.textContent).toBe("box-a");
+            // unreachable peers link too, peers without a url stay plain text
+            const unreachable = [...page.el.querySelectorAll(".fleet-peer")][5];
+            expect(unreachable.querySelector("a.fleet-id").getAttribute("href")).toBe("http://10.0.0.40:8080");
+            expect([...page.el.querySelectorAll(".fleet-peer")][4].querySelector("a.fleet-id")).toBeNull();
+          });
+          await atest("fleet totals gain error count and req/min delta chips", () => {
+            const chips = [...page.el.querySelectorAll("[data-totals] .fleet-chip")].map((c) => [
+              c.querySelector(".fleet-chip-label").textContent,
+              c.querySelector(".fleet-chip-value").textContent,
+            ]);
+            const byLabel = Object.fromEntries(chips);
+            // 2 + 5 http errors across the live peers
+            expect(byLabel["Errors"]).toBe("7");
+            // the req/min delta needs two rounds >= 30 s apart; the rapid
+            // selftest refresh shows the placeholder, not a bogus rate
+            expect(byLabel["Req/min"]).toBe("—");
+          });
+          await atest("fleet per-peer stats render as count boxes", () => {
+            const liveCard = [...page.el.querySelectorAll(".fleet-peer")][0];
+            const boxes = [...liveCard.querySelectorAll(".fleet-stat")].map((b) => [
+              b.querySelector(".fleet-stat-value").textContent,
+              b.querySelector(".fleet-stat-label").textContent,
+            ]);
+            // box-a reports no per-model speed, so no t/s box
+            expect(boxes).toEqual([["42", "req"], ["100", "in tok"], ["200", "out tok"], ["5", "cached"]]);
+            // hot-box reports avg_gen_speed: it becomes the decode
+            // headline instead of a fifth box
+            const hot = [...page.el.querySelectorAll(".fleet-peer")][3];
+            expect(hot.querySelectorAll(".fleet-stat").length).toBe(4);
+            expect(hot.querySelector(".fleet-decode-num").textContent).toContain("30.0");
+            // a 92°C reading turns hot-box's temp bar critical red
+            expect(hot.querySelectorAll(".fleet-metric--crit").length).toBe(1);
+          });
+          await atest("fleet history card renders band charts for the selected window", async () => {
+            const settleBands = async () => {
+              for (let i = 0; i < 50 && !page.el.querySelector(".fleet-band-fill"); i++) {
+                await new Promise((r) => setTimeout(r, 20));
+              }
+            };
+            await settleBands();
+            const hist = page.el.querySelector("[data-history]");
+            expect(hist.style.display).toBe("");
+            // 24H is the default window and renders active
+            expect(hist.querySelector(".ag-window-active").textContent).toBe("24H");
+            expect(hist.querySelectorAll("[data-history-window]").length).toBe(5);
+            // all seven metrics have data in the mock; the dead probe is
+            // skipped, so no chart is dropped
+            expect(hist.querySelectorAll(".fleet-band").length).toBe(7);
+            expect(hist.querySelectorAll(".fleet-band-fill").length).toBe(7);
+            // TEMP medians per bucket: (60+50)/2, (62+52)/2, (64+54)/2 —
+            // the label shows the last bucket's median
+            const tempCard = hist.querySelectorAll(".fleet-band")[0];
+            expect(tempCard.querySelector(".fleet-band-title").textContent).toBe("GPU TEMP");
+            expect(tempCard.querySelector(".fleet-band-now").textContent).toBe("59°C");
+            // a band chart is two elements: fill polygon + median polyline
+            expect(tempCard.querySelectorAll(".fleet-band-line").length).toBe(1);
+            // REQ/MIN medians: (10+5)/2, (12+6)/2, (14+7)/2 -> last 10.5 -> "11"
+            const charts = [...hist.querySelectorAll(".fleet-band")].map((c) => c.querySelector(".fleet-band-title").textContent);
+            expect(charts).toEqual(["GPU TEMP", "GPU UTIL", "MEMORY", "VRAM", "DECODE", "REQ/MIN", "ERR/MIN"]);
+            const reqCard = hist.querySelectorAll(".fleet-band")[5];
+            expect(reqCard.querySelector(".fleet-band-now").textContent).toBe("11");
+            // switching windows refetches with the new window param
+            const requested = [];
+            const realFetch2 = window.fetch;
+            window.fetch = function (url) {
+              if (String(url).includes("/api/fleet/history")) requested.push(String(url));
+              return realFetch2.apply(this, arguments);
+            };
+            try {
+              hist.querySelector('[data-history-window="7d"]').click();
+              for (let i = 0; i < 50 && !requested.some((u) => u.includes("window=7d")); i++) {
+                await new Promise((r) => setTimeout(r, 20));
+              }
+              expect(requested.some((u) => u.includes("window=7d"))).toBe(true);
+            } finally {
+              window.fetch = realFetch2;
+            }
           });
           page.destroy();
           page.el.remove();
+          window.fetch = realFetch;
+        }
+
+        group("activity page — fleet drill-down params");
+        {
+          const realFetch = window.fetch;
+          const requested = [];
+          window.fetch = function (url) {
+            const asString = String(url);
+            requested.push(asString);
+            if (asString.includes("/api/metrics/activity")) {
+              return Promise.resolve(new Response(JSON.stringify({ data: [], total: 0, page: 1, total_pages: 0 }), { status: 200 }));
+            }
+            if (asString.includes("/api/metrics/overview")) {
+              return Promise.resolve(new Response(JSON.stringify({ start: 0, end: 0, bucket_seconds: 300, buckets: [], models: [], recorded_models: [] }), { status: 200 }));
+            }
+            if (asString.includes("/api/metrics/diagnostics")) {
+              return Promise.resolve(new Response(JSON.stringify({ recorded_models: [] }), { status: 200 }));
+            }
+            if (asString.includes("/api/metrics/stats")) {
+              return Promise.resolve(new Response(JSON.stringify({ total_requests: 0, total_input_tokens: 0, total_output_tokens: 0, total_cache_tokens: 0 }), { status: 200 }));
+            }
+            return realFetch.apply(this, arguments);
+          };
+          const realHash = location.hash;
+          location.hash = "#/activity?peer=box-a&model=model_a";
+          const page = ActivityPage();
+          document.body.appendChild(page.el);
+          const settle = async () => {
+            for (let i = 0; i < 50 && !page.el.querySelector(".activity-table-title").textContent.includes("box-a"); i++) {
+              await new Promise((r) => setTimeout(r, 20));
+            }
+          };
+          await settle();
+          await atest("activity page pins the table to the hash's peer/model", () => {
+            const list = requested.find((u) => u.includes("/api/metrics/activity"));
+            expect(list).toContain("peer=box-a");
+            expect(list).toContain("model=model_a");
+            // the window graphs moved to the Stats tab; the activity page
+            // must not fetch their endpoints anymore
+            expect(requested.some((u) => u.includes("/api/metrics/overview"))).toBe(false);
+            expect(requested.some((u) => u.includes("/api/metrics/diagnostics"))).toBe(false);
+            // the table names its scope so a shared URL's filter is visible
+            expect(page.el.querySelector(".activity-table-title").textContent).toContain("box-a");
+            expect(page.el.querySelector(".activity-table-title").textContent).toContain("model_a");
+          });
+          page.destroy();
+          page.el.remove();
+          location.hash = realHash;
           window.fetch = realFetch;
         }
 
@@ -1229,6 +1537,7 @@
           // cascade into false failures.
           localStorage.removeItem("activity-graph-window");
           localStorage.removeItem("activity-graph-hidden");
+          localStorage.removeItem("stats-graphs-collapsed");
           window.fetch = function (url) {
             const u = String(url);
             if (u.includes("/api/metrics/overview")) {
@@ -1296,9 +1605,58 @@
             expect(seen.some((u) => u.includes("window=30d"))).toBeTruthy();
             expect([...graphs.el.querySelectorAll(".ag-window-btn")].pop().className).toContain("ag-window-active");
           });
+          await atest("collapse toggle folds the card to its header (persisted)", async () => {
+            const btn = graphs.el.querySelector("[data-collapse-toggle]");
+            btn.click();
+            await settle(() => graphs.el.classList.contains("ag-collapsed"));
+            // The selftest page does not load the app stylesheet, so this
+            // asserts the functional contract (class + persistence); the
+            // .ag-collapsed CSS rule itself is verified in the real UI.
+            expect(graphs.el.classList.contains("ag-collapsed")).toBe(true);
+            expect(localStorage.getItem("stats-graphs-collapsed")).toBe("true");
+            btn.click();
+            await settle(() => !graphs.el.classList.contains("ag-collapsed"));
+            expect(graphs.el.classList.contains("ag-collapsed")).toBe(false);
+            // restore hermetic state for later groups
+            localStorage.removeItem("stats-graphs-collapsed");
+          });
           graphs.destroy();
           graphs.el.remove();
           window.fetch = realFetch;
+        }
+
+        group("back-to-top button");
+        {
+          // The selftest page never boots the app shell, so construct the
+          // button the way main.js does. Groups before this one removed
+          // their components — give the page scrollable height for the
+          // test, then clean up.
+          initBackToTop();
+          const btn = document.getElementById("back-to-top");
+          const scroller = document.scrollingElement || document.documentElement;
+          const spacer = document.createElement("div");
+          spacer.style.height = "2500px";
+          document.body.appendChild(spacer);
+          const waitFor = async (pred) => {
+            for (let i = 0; i < 50 && !pred(); i++) {
+              await new Promise((r) => setTimeout(r, 20));
+            }
+          };
+          await atest("back-to-top appears after scrolling and returns to top", async () => {
+            expect(btn === null).toBe(false);
+            scroller.scrollTo({ top: 0 });
+            await waitFor(() => !btn.classList.contains("visible"));
+            expect(btn.classList.contains("visible")).toBe(false);
+            scroller.scrollTo({ top: 1200 });
+            await waitFor(() => btn.classList.contains("visible"));
+            expect(btn.classList.contains("visible")).toBe(true);
+            btn.click();
+            await waitFor(() => scroller.scrollTop < 50);
+            expect(scroller.scrollTop < 50).toBe(true);
+            await waitFor(() => !btn.classList.contains("visible"));
+          });
+          spacer.remove();
+          scroller.scrollTo({ top: 0 });
         }
 
         group("chat SSE — OpenAI chat/completions");

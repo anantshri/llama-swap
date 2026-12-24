@@ -514,6 +514,97 @@ func TestServer_APIMetricsActivityFilters(t *testing.T) {
 	}
 }
 
+func TestServer_APIMetricsActivityPeerFilter(t *testing.T) {
+	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
+
+	// ids 1..5: peer rows for box-a/box-b plus keyless local rows, so the
+	// peer filter is exercised alone and combined with a model filter.
+	entries := []ActivityLogEntry{
+		{Timestamp: time.Unix(1000, 0), Model: "m1", PeerID: "box-a", ReqPath: "/v1/chat/completions"},
+		{Timestamp: time.Unix(1001, 0), Model: "m2", PeerID: "box-a", ReqPath: "/v1/chat/completions"},
+		{Timestamp: time.Unix(1002, 0), Model: "m1", PeerID: "box-b", ReqPath: "/v1/chat/completions"},
+		{Timestamp: time.Unix(1003, 0), Model: "m1", ReqPath: "/v1/chat/completions"},
+		{Timestamp: time.Unix(1004, 0), Model: "m3", PeerID: "box-b", ReqPath: "/v1/chat/completions"},
+	}
+	for _, entry := range entries {
+		if _, ok := s.metrics.queueMetrics(entry); !ok {
+			t.Fatal("queueMetrics failed")
+		}
+	}
+
+	tests := []struct {
+		name  string
+		query string
+		want  []int
+	}{
+		{"single peer", "?peer=box-a", []int{2, 1}},
+		{"other peer", "?peer=box-b", []int{5, 3}},
+		{"peer without rows", "?peer=box-c", []int{}},
+		{"peer and model combined", "?peer=box-a&model=m2", []int{2}},
+		{"peer and model with no overlap", "?peer=box-a&model=m3", []int{}},
+		{"unknown peer is just no rows", "?peer=nonsense", []int{}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/metrics/activity"+tt.query, nil))
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d body=%q", w.Code, w.Body.String())
+			}
+			var page store.ActivityPage
+			if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if page.Total != len(tt.want) {
+				t.Fatalf("Total = %d, want %d", page.Total, len(tt.want))
+			}
+			if len(page.Data) != len(tt.want) {
+				t.Fatalf("len(Data) = %d, want %d", len(page.Data), len(tt.want))
+			}
+			for i, wantID := range tt.want {
+				if page.Data[i].ID != wantID {
+					t.Fatalf("Data[%d].ID = %d, want %d", i, page.Data[i].ID, wantID)
+				}
+			}
+		})
+	}
+}
+
+func TestServer_ActivityOverviewPeerFilter(t *testing.T) {
+	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
+	for _, entry := range []ActivityLogEntry{
+		{Timestamp: time.Now().Add(-time.Minute), Model: "m1", PeerID: "box-a", ReqPath: "/v1/chat/completions"},
+		{Timestamp: time.Now().Add(-time.Minute), Model: "m2", PeerID: "box-b", ReqPath: "/v1/chat/completions"},
+	} {
+		if _, ok := s.metrics.queueMetrics(entry); !ok {
+			t.Fatal("queueMetrics failed")
+		}
+	}
+
+	// The graph endpoints share activityGraphWindow with the table, so the
+	// same ?peer= param must scope their buckets and recorded models.
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/metrics/overview?window=1h&peer=box-a", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%q", w.Code, w.Body.String())
+	}
+	var overview store.ActivityOverview
+	if err := json.Unmarshal(w.Body.Bytes(), &overview); err != nil {
+		t.Fatal(err)
+	}
+	if len(overview.RecordedModels) != 1 || overview.RecordedModels[0].ID != "box-a/m1" || overview.RecordedModels[0].PeerID != "box-a" {
+		t.Fatalf("recorded models = %+v, want only box-a/m1", overview.RecordedModels)
+	}
+	var requests int64
+	for _, m := range overview.Models {
+		requests += m.Requests
+	}
+	if requests != 1 {
+		t.Fatalf("model requests = %d, want 1", requests)
+	}
+}
+
 func TestServer_APIMetricsActivityInvalidFilters(t *testing.T) {
 	s := newTestServer(newStubRouter(nil, ""), newStubRouter(nil, ""))
 
@@ -542,6 +633,9 @@ func TestServer_APIMetricsStats(t *testing.T) {
 		{Timestamp: time.Unix(1, 0), Model: "m1", Tokens: TokenMetrics{InputTokens: 1, OutputTokens: 2, CachedTokens: 1, PromptPerSecond: 10, TokensPerSecond: 20}},
 		{Timestamp: time.Unix(2, 0), Model: "m1", Tokens: TokenMetrics{InputTokens: 3, OutputTokens: 4, PromptPerSecond: 30, TokensPerSecond: 40}},
 		{Timestamp: time.Unix(3, 0), Model: "m2", Tokens: TokenMetrics{InputTokens: 5, OutputTokens: 6, PromptPerSecond: 50}},
+		// failure rows count in TotalHTTPError but carry no tokens
+		{Timestamp: time.Unix(4, 0), Model: "m1", RespStatusCode: 429},
+		{Timestamp: time.Unix(5, 0), Model: "m2", RespStatusCode: 500},
 	} {
 		if _, ok := s.metrics.queueMetrics(entry); !ok {
 			t.Fatal("queueMetrics failed")
@@ -557,8 +651,13 @@ func TestServer_APIMetricsStats(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &stats); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if stats.TotalRequests != 2 || stats.TotalInputTokens != 4 || stats.TotalOutputTokens != 6 || stats.TotalCacheTokens != 1 {
+	// TotalRequests is the store's max-row-id marker (pre-port API), so it
+	// moves with the 429 row's id rather than counting rows.
+	if stats.TotalRequests != 4 || stats.TotalInputTokens != 4 || stats.TotalOutputTokens != 6 || stats.TotalCacheTokens != 1 {
 		t.Fatalf("stats = %+v", stats)
+	}
+	if stats.TotalHTTPError != 1 {
+		t.Fatalf("TotalHTTPError = %d, want 1 (m1's 429)", stats.TotalHTTPError)
 	}
 	if stats.PromptHistogram == nil || stats.GenerationHistogram == nil {
 		t.Fatalf("expected histograms: %+v", stats)
@@ -566,7 +665,7 @@ func TestServer_APIMetricsStats(t *testing.T) {
 	if len(stats.Models) != 1 || stats.Models[0].Model != "m1" {
 		t.Fatalf("models = %+v, want only m1", stats.Models)
 	}
-	if stats.Models[0].Requests != 2 || stats.Models[0].InputTokens != 4 || stats.Models[0].OutputTokens != 6 || stats.Models[0].CachedTokens != 1 {
+	if stats.Models[0].Requests != 3 || stats.Models[0].InputTokens != 4 || stats.Models[0].OutputTokens != 6 || stats.Models[0].CachedTokens != 1 {
 		t.Fatalf("m1 stats = %+v", stats.Models[0])
 	}
 	if stats.Models[0].AvgPromptSpeed == nil || *stats.Models[0].AvgPromptSpeed != 20 {
@@ -575,8 +674,8 @@ func TestServer_APIMetricsStats(t *testing.T) {
 	if stats.Models[0].AvgGenSpeed == nil || *stats.Models[0].AvgGenSpeed != 30 {
 		t.Fatalf("m1 avg gen speed = %v, want 30", stats.Models[0].AvgGenSpeed)
 	}
-	if !stats.Models[0].LastUsed.Equal(time.Unix(2, 0).UTC()) {
-		t.Fatalf("m1 last used = %v, want %v", stats.Models[0].LastUsed, time.Unix(2, 0).UTC())
+	if !stats.Models[0].LastUsed.Equal(time.Unix(4, 0).UTC()) {
+		t.Fatalf("m1 last used = %v, want %v", stats.Models[0].LastUsed, time.Unix(4, 0).UTC())
 	}
 
 	// Without a model filter the endpoint aggregates over every model.
@@ -588,14 +687,17 @@ func TestServer_APIMetricsStats(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &stats); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if stats.TotalRequests != 3 || len(stats.Models) != 2 {
+	if stats.TotalRequests != 5 || len(stats.Models) != 2 {
 		t.Fatalf("unfiltered stats = %+v", stats)
 	}
 	if stats.FirstTimestamp == nil || !stats.FirstTimestamp.Equal(time.Unix(1, 0).UTC()) {
 		t.Fatalf("first timestamp = %v", stats.FirstTimestamp)
 	}
-	if stats.LastTimestamp == nil || !stats.LastTimestamp.Equal(time.Unix(3, 0).UTC()) {
+	if stats.LastTimestamp == nil || !stats.LastTimestamp.Equal(time.Unix(5, 0).UTC()) {
 		t.Fatalf("last timestamp = %v", stats.LastTimestamp)
+	}
+	if stats.TotalHTTPError != 2 {
+		t.Fatalf("TotalHTTPError = %d, want 2 (429 + 500)", stats.TotalHTTPError)
 	}
 }
 

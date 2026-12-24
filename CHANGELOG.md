@@ -11,11 +11,97 @@ Long-form entries with full context live in
 ## [Unreleased]
 
 ### Added
+- **Back-to-top button**: any page taller than a viewport shows a
+  floating button at the bottom-right once you scroll past ~400px;
+  clicking smooth-scrolls back to the top. App-level (one instance,
+  theme-aware, hides itself at the top and on short pages).
+### Changed
+- **Percentile jargon replaced with plain words**: per-model
+  diagnostics on Stats show "typical 13.2s · slowest 5% 15.9s ·
+  3 requests" (human-formatted durations via `formatDuration`, full
+  explanation on hover) instead of "p50 13231ms · p95 15895ms (3)".
+  The Request latency chart caption says the same in words, and
+  prompt-size ranges read "100–900" with an "80% of requests ran
+  between …" tooltip.
+- **Stats tab restructure**: the summary card leads, with a section
+  nav under the heading (Overview / Graphs / Models / Tools & MCP)
+  that scrolls to each section. The window graphs card below the
+  summary is now **collapsible** to just its header (chevron, state
+  persists per browser), its sections are reordered (traffic first:
+  requests, tokens, output-by-hour; then latency, model share, token
+  ratios, prompt performance, routes/tasks, per-model diagnostics),
+  and "Prompt size vs speed" is redesigned from stacked per-bucket
+  boxes into one compact table (size, prefill and decode p50 over
+  inline bars scaled per column, p10/p90 context, samples).
+- **Window graphs moved from Activity to Stats** (top of the page):
+  the requests/tokens/latency/heatmap/model-share/ratios/prompt/
+  routes/tasks/per-model diagnostics card (with its 1h–30d window
+  switcher and model chips) now leads the Stats tab above the model
+  tables and Tools & MCP, making Stats the analytics home. /activity
+  becomes a focused request browser: totals summary, in-flight
+  requests, and the table. The graphs card no longer fetches anything
+  on /activity, and the graphs menu drops its "Speed histograms"
+  entry, which only existed to toggle the activity summary card's
+  histograms (those now always render there).
+- **Fleet tab redesign** (sparkDash-inspired): peer cards now use
+  labeled metric bars (label + value + hue-coded proportion bar +
+  inline trend sparkline) instead of bordered sparkline boxes; a big
+  decode headline with loaded-model pills in a card footer; status
+  dot + name in the header with right-aligned version; borderless
+  count pairs; one hue per quantity (memory sky, VRAM teal, temp
+  amber — turning red at critical, GPU purple, CPU slate, disk green)
+  reused across bars, sparklines and tiles. Fleet KPI tiles got the
+  same treatment: big value with unit suffix over a soft area chart.
+  All theme-variable based, so light and dark stay cohesive.
+- **Peer names open the peer dashboard**: on the fleet tab, clicking a
+  peer's name opens its dashboard URL in a new tab. `/api/fleet` now
+  includes each peer's URL (operator grant only; embedded
+  `user:pass@` credentials are stripped — API keys are still never
+  sent to the browser).
+### Added
+- **Dummy tool-call seeder** (`scripts/dev/seed-tool-stats.py`):
+  inserts plausible `/v1/chat/completions` activity rows and
+  `tool_calls` observations (offered + called, MCP-style tool names
+  grouped by the same convention the recorder uses) into a dev
+  activity database, so the Stats tab's Tools & MCP card can be
+  previewed without real tool traffic.
+- **Fleet history tiers + band charts** (issue #36 Tier 2): a
+  background sampler stores one reading per peer per minute — GPU
+  temp/util, memory/VRAM/disk, decode t/s and cumulative request/
+  error counters — kept 48 hours, rolled up into 15-minute buckets
+  kept 30 days, pruned on every round. A history card on the fleet
+  tab charts 1H/6H/24H (raw) and 7D/30D (rollup) windows as
+  median-line + min/max-band charts across live peers for GPU temp,
+  utilization, memory, VRAM, decode, requests/min and errors/min;
+  dead probes are excluded from gauges and a peer's first-ever
+  sample has no rate. Endpoint: `GET /api/fleet/history` (operator).
+- **Fleet error counts and request deltas** (issue #36 Tier 2):
+  `/api/metrics/stats` now reports `total_http_errors`; the fleet
+  totals strip gains an Errors chip and a Req/min chip computed
+  from consecutive poll rounds (placeholder until two rounds >= 30 s
+  apart, so a manual refresh cannot fabricate a rate).
+- **Fleet KPI strip, health findings, peer activity drill-down**
+  (issue #36, sparkDash-inspired): the totals strip gains a fleet
+  hardware row — average GPU temp, GPU util, pool-based memory and
+  VRAM percentages and decode t/s across live peers, each with a
+  client-side trend sparkline kept across page visits. Health
+  findings computed only from the `/api/fleet` payload render as
+  warn/critical chips (peer unreachable; GPU temp ≥85/≥90 °C; RAM/
+  VRAM ≥90/≥97 % used; disk <10/<5 % free; several models loaded;
+  peer catalog errors) and link into the flagged peer's activity.
+  Peer cards link to `#/activity?peer=<id>` and loaded-model chips
+  to `#/activity?peer=<id>&model=<id>`. The activity list, overview
+  and diagnostics endpoints accept `?peer=` (a `PeerID` term in
+  `store.ActivityFilter`), and the graphs' recorded-model list
+  scopes to the pinned peer; the pinned scope is named in the table
+  title.
 - **Per-graph show/hide on the Activity tab**: a menu on the graphs
-  card toggles each section (Requests, Tokens, Request latency,
-  Output by hour, Model share, Token ratios, Prompt sizes, Routes,
-  Tasks, Per-model diagnostics) independently; choices persist per
-  browser, and hiding everything shows a recovery hint.
+  card toggles each section (Speed histograms, Requests, Tokens,
+  Request latency, Output by hour, Model share, Token ratios, Prompt
+  sizes, Routes, Tasks, Per-model diagnostics) independently; choices
+  persist per browser, and hiding everything shows a recovery hint.
+  "Speed histograms" hides the prompt/token-processing charts on the
+  stats card.
 - **Fleet hardware view** (issue #31 feedback): per-peer cards show
   CPU/RAM/VRAM/GPU-util sparklines and the disk space of live llama-swap
   peers, plus which models are loaded with their process state. New
@@ -24,8 +110,10 @@ Long-form entries with full context live in
   peer's recent performance history (last 40 ticks per series).
 - **Fleet tab** (issue #31): a new UI tab aggregating the configured
   peers. The backend (`GET /api/fleet`, operator grant) probes each peer's
-  `/api/version` server-side with a short timeout — peer API keys and proxy
-  URLs never reach the browser (a failed catalog fetch's error text can
+  `/api/version` server-side with a short timeout — peer API keys never
+  reach the browser; peer URLs are included (embedded userinfo stripped)
+  so operator clicks can open a peer's dashboard in a new tab
+  (a failed catalog fetch's error text can
   name the peer's host, same as the existing /api/peers endpoint) and
   classifies peers as live llama-swap,
   reachable upstream, or unreachable, and for live peers fetches their
@@ -403,6 +491,20 @@ Long-form entries with full context live in
   serving peer ID.
 
 ### Fixed
+- **Fleet spark cards dropped peers without GPU history**: a peer whose
+  `gpu_stats`/`sys_stats` carries a single reading (older peer build)
+  lost its VRAM/GPU/TEMP cards entirely — the fleet showed only CPU
+  and RAM. Cards now render with the current value (hover explains the
+  missing trend line); full history still draws the trend graph.
+- **Fleet unified-memory systems showed redundant RAM + VRAM**: on
+  GB10/DGX Spark-style boxes the GPU reports the system memory as its
+  own, so both cards tracked the same pool. When the GPU memory total
+  matches the system total (±5%), the pair collapses into one
+  full-width MEMORY (UNIFIED) card (CPU pairs with GPU util instead).
+- **Graph show/hide menu was clipped by the card**: `.card` clips
+  children, so the popover cut off whenever the graphs card was short
+  (few sections visible). The graphs card no longer clips; the menu
+  can extend past its edge.
 - **Menu document listeners leaked across SPA navigation**: the
   activity table's columns menu and the graphs card's show/hide menu
   attached `document` click/keydown handlers that were never removed

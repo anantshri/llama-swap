@@ -48,3 +48,46 @@ to hide individual graph types.
   matching.
 - Known cosmetic gap (not fixed): the "Output by hour" checkbox is a
   silent no-op on the 1H/12H windows (section not rendered there).
+
+## Round 2 (same day) — clipping, fleet fallback, histograms toggle
+
+Follow-ups from use:
+
+1. **Menu clipped by the card**: `.card { overflow: hidden }` cut the
+   popover whenever the card was short (few sections on). Graphs card
+   sets `overflow: visible`; verified with a 351px card — the 408px
+   popover renders fully past its edge (playwright geometry check).
+2. **/fleet showed only CPU and RAM**: peers on older builds send
+   gpu_stats with a single (latest) reading, so VRAM/GPU/TEMP series
+   had <2 points and sparkCard dropped the cards. sparkCard now
+   renders from one reading (current value, hover notes the missing
+   history). Also fixed a double value label (sparkSVG emitted
+   .fleet-spark-now AND sparkCard added a second one).
+3. **Histograms in the menu**: graphSectionsHidden store moved to
+   module scope and exported; SECTION_DEFS gains "Speed histograms";
+   pages/activity.js toggles the stats card's .activity-histograms
+   from a subscription.
+
+Selftest: fleet mock gains mini-box (single-tick peer) asserting 5
+current-value cards without trend lines; totals assertions updated.
+182/182 selftests; aidc-scan clean.
+
+**Gotchas**: embedded __selftest.html needs `go build` after every
+edit (a test-only edit without rebuild runs stale code); `pkill -f`
+self-matched the shell's own command line (use `pkill -x`); the
+popover must be opened before clicking its checkboxes in playwright.
+
+## Round 3 (same day) — unified-memory peers (GB10/DGX Spark)
+
+User: on GB10/DGX Spark there is no RAM/VRAM split; discrete-GPU
+boxes do have one. Fleet render now compares reported totals per peer
+(GPU total within 5% of system total → unified) and collapses RAM +
+VRAM into one full-width MEMORY (UNIFIED) card, pairing CPU with GPU
+util — the spark grid stays even in both layouts. Detection is
+value-based on purpose: the perf stream has no unified flag and the
+hardware catalog's memory.kind is unreliable across detectors.
+
+Selftest: spark-box peer (GPU total == system total) asserts the
+4-card layout (TEMP wide, CPU|GPU, MEM wide, no VRAM); mini-box
+totals made distinct from sys so it stays on the discrete path.
+183/183 selftests; aidc-scan clean.

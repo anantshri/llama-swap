@@ -9,6 +9,7 @@ import { compactNumbers, currencyPref, defaultRatesPref, inrPerUsdPref, showCost
 import { formatCompactNumber } from "../util/format.js";
 import { estimateCostUSD, formatCost, resolveRates } from "../util/pricing.js";
 import { models } from "../api.js";
+import { ActivityGraphs } from "../components/activityGraphs.js";
 
 const nf = new Intl.NumberFormat();
 
@@ -56,14 +57,25 @@ export function StatsPage() {
     <div class="page page-stats">
       <h2 class="stats-heading">Model Usage Stats</h2>
 
+      <!-- Section nav: jump to a section without scrolling -->
+      <div class="stats-nav" data-nav>
+        <button class="stats-nav-btn" data-nav-target="stats-overview">Overview</button>
+        <button class="stats-nav-btn" data-nav-target="stats-graphs">Graphs</button>
+        <button class="stats-nav-btn" data-nav-target="stats-models">Models</button>
+        <button class="stats-nav-btn" data-nav-target="stats-tools">Tools &amp; MCP</button>
+      </div>
+
       <!-- Summary row -->
-      <div class="stats-summary card" data-summary></div>
+      <div class="stats-summary card" id="stats-overview" data-summary></div>
+
+      <!-- Window graphs below the summary; collapsible to just the header -->
+      <div id="stats-graphs" data-graphs></div>
 
       <!-- Time range info -->
       <p class="stats-timespan" data-timespan></p>
 
       <!-- Models still in the configuration -->
-      <div class="card stats-table-wrap" data-active-wrap>
+      <div class="card stats-table-wrap" id="stats-models" data-active-wrap>
         <h3 class="stats-table-title">Active Models<span class="muted stats-table-count" data-active-count></span></h3>
         <table class="stats-table">
           ${theadHtml}
@@ -82,7 +94,7 @@ export function StatsPage() {
       </div>
 
       <!-- Tool & MCP call statistics (issue #30) -->
-      <div class="card stats-table-wrap" data-tools-wrap>
+      <div class="card stats-table-wrap" id="stats-tools" data-tools-wrap>
         <h3 class="stats-table-title">Tools &amp; MCP<span class="muted stats-table-count" data-tools-count></span></h3>
         <p class="muted stats-table-hint">Tool calls counted from model responses; offered counts from the definitions clients send. Retention follows toolStatsMaxRows, independent of the activity log.</p>
         <div data-tools-body></div>
@@ -91,6 +103,16 @@ export function StatsPage() {
   `);
 
   const summaryEl = root.querySelector("[data-summary]");
+  // Window graphs sit below the summary; collapsible to just the header.
+  const graphs = ActivityGraphs();
+  root.querySelector("[data-graphs]").appendChild(graphs.el);
+
+  // Section nav: smooth-scroll to each section.
+  root.querySelectorAll("[data-nav-target]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.getElementById(btn.getAttribute("data-nav-target"))?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  });
   const timespanEl = root.querySelector("[data-timespan]");
   const theads = [...root.querySelectorAll("thead")];
   const activeWrap = root.querySelector("[data-active-wrap]");
@@ -513,6 +535,7 @@ export function StatsPage() {
     el: root,
     destroy() {
       cleanupAll(subs);
+      graphs.destroy();
     },
   };
 }

@@ -172,12 +172,14 @@ function inflightCellHtml(req, key, nowMs, canceling) {
 
 // ActivityTable(options):
 //   model          — pin the table to one model (model detail page); omit for all
+//   peer           — pin the table to one peer's rows (fleet drill-down); omit for all
 //   showModel      — show the Model column (default true)
 //   showPagination — server-side paging + filter drawer (default true)
 //   storagePrefix  — localStorage key prefix (default "activity")
 export function ActivityTable(options = {}) {
   const {
     model = "",
+    peer = "",
     showModel = true,
     showPagination = true,
     storagePrefix = "activity",
@@ -288,6 +290,7 @@ export function ActivityTable(options = {}) {
   const filterMax = root.querySelector("[data-filter-max]");
   const paginationEl = root.querySelector("[data-pagination]");
   const inflightToggle = root.querySelector("[data-inflight-toggle]");
+  const inflightLabel = root.querySelector(".activity-inflight-label");
   const inflightBody = root.querySelector("[data-inflight-body]");
   const inflightHead = root.querySelector("[data-inflight-head]");
   const inflightTbody = root.querySelector("[data-inflight-tbody]");
@@ -297,6 +300,14 @@ export function ActivityTable(options = {}) {
 
   filterMin.value = filterMinId.get();
   filterMax.value = filterMaxId.get();
+
+  // In-flight entries carry no peer id, so a peer-pinned table (fleet
+  // drill-down) cannot scope this panel; say so instead of implying a
+  // filter that is not applied.
+  if (peer && !model) {
+    inflightLabel.textContent = "In-flight Requests · all peers";
+    inflightLabel.title = "In-flight requests cannot be scoped to one peer";
+  }
 
   function visible() {
     const set = new Set(visibleColumns.get());
@@ -395,8 +406,11 @@ export function ActivityTable(options = {}) {
   }
 
   function renderTitle() {
-    if (model) {
-      titleEl.innerHTML = `Activity <span class="muted activity-title-count">(${total.toLocaleString()})</span>`;
+    if (model || peer) {
+      // A pinned scope (model detail page or fleet drill-down) names itself
+      // so a shared URL's filter is visible in the page.
+      const scope = [peer, model].filter(Boolean).join(" · ");
+      titleEl.innerHTML = `Activity ${escapeHtml(scope)} <span class="muted activity-title-count">(${total.toLocaleString()})</span>`;
     } else {
       titleEl.innerHTML = "";
     }
@@ -446,6 +460,7 @@ export function ActivityTable(options = {}) {
     try {
       const params = { page, limit, sort, order };
       if (model) params.model = model;
+      if (peer) params.peer = peer;
       if (srcPrefix) params.srcPrefix = srcPrefix;
       if (filterMinId.get()) params.minID = Number(filterMinId.get());
       if (filterMaxId.get()) params.maxID = Number(filterMaxId.get());

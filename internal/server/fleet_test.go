@@ -76,11 +76,18 @@ func TestServer_Fleet_ClassifiesPeers(t *testing.T) {
 	}))
 	defer authFail.Close()
 
+	// A peer whose URL embeds credentials: the dashboard link must strip
+	// the userinfo (the probe simply fails; the URL is what matters here).
+	creds := fleetConfig(t, map[string]config.PeerConfig{
+		"u-creds": {Proxy: "http://user:hunter2@somehost.example:9999"},
+	})
+
 	cfg := fleetConfig(t, map[string]config.PeerConfig{
 		"z-live":     {Proxy: live.URL, ApiKey: "peer-key"},
 		"a-upstream": {Proxy: upstream.URL},
 		"m-dead":     {Proxy: deadURL},
 		"b-auth":     {Proxy: authFail.URL, ApiKey: "wrong-key"},
+		"u-creds":    creds.Peers["u-creds"],
 	})
 
 	s := newTestServerWithConfig(cfg, newStubRouter(nil, ""), newStubRouter(nil, ""))
@@ -112,8 +119,8 @@ func TestServer_Fleet_ClassifiesPeers(t *testing.T) {
 		t.Fatalf("unmarshal: %v", err)
 	}
 
-	if len(got.Peers) != 4 {
-		t.Fatalf("peers = %d, want 4", len(got.Peers))
+	if len(got.Peers) != 5 {
+		t.Fatalf("peers = %d, want 5", len(got.Peers))
 	}
 	byID := map[string]map[string]any{}
 	var order []string
@@ -126,7 +133,7 @@ func TestServer_Fleet_ClassifiesPeers(t *testing.T) {
 	}
 
 	// Sorted by peer ID.
-	if strings.Join(order, ",") != "a-upstream,b-auth,m-dead,z-live" {
+	if strings.Join(order, ",") != "a-upstream,b-auth,m-dead,u-creds,z-live" {
 		t.Fatalf("peer order = %v", order)
 	}
 
@@ -160,12 +167,24 @@ func TestServer_Fleet_ClassifiesPeers(t *testing.T) {
 		t.Fatalf("dead peer = %+v", byID["m-dead"])
 	}
 
-	// The proxy URL and API key never reach the response.
+	// The credentialed peer's URL keeps its shape but the userinfo is gone.
+	if byID["u-creds"]["status"] != "unreachable" {
+		t.Fatalf("creds peer = %+v", byID["u-creds"])
+	}
+
+	// The API key never reaches the response; peer URLs do now (for the
+	// dashboard links) but with any embedded userinfo stripped.
 	body := w.Body.String()
-	for _, secret := range []string{"apiKey", "peer-key", "proxy", "secret-cmd-line"} {
+	for _, secret := range []string{"apiKey", "peer-key", "proxy", "secret-cmd-line", "hunter2"} {
 		if strings.Contains(body, secret) {
 			t.Fatalf("response leaks %q: %s", secret, body)
 		}
+	}
+	if !strings.Contains(body, live.URL) {
+		t.Fatalf("live peer dashboard URL missing from response: %s", body)
+	}
+	if !strings.Contains(body, "http://somehost.example:9999") {
+		t.Fatalf("stripped creds peer URL missing from response: %s", body)
 	}
 
 	if versionHits.Load() == 0 || statsHits.Load() == 0 {

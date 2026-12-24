@@ -136,7 +136,7 @@ func (r *activityRepository) Diagnostics(ctx context.Context, filter store.Activ
 		result.Models = append(result.Models, store.ActivityModelDiagnostics{Model: model, ActivityDiagnosticValues: aggregate.values()})
 	}
 	slices.SortFunc(result.Models, func(a, b store.ActivityModelDiagnostics) int { return strings.Compare(a.Model, b.Model) })
-	result.RecordedModels, err = r.activityRecordedModels(ctx)
+	result.RecordedModels, err = r.activityRecordedModels(ctx, filter.PeerID)
 	return result, err
 }
 

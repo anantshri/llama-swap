@@ -330,6 +330,7 @@ export function fetchPlaygroundModels() {
 export async function getActivity(params = {}) {
   const query = new URLSearchParams();
   if (params.model) query.set("model", params.model);
+  if (params.peer) query.set("peer", params.peer);
   if (params.page) query.set("page", String(params.page));
   if (params.limit) query.set("limit", String(params.limit));
   if (params.sort) query.set("sort", params.sort);
@@ -353,6 +354,15 @@ export async function getTailcatStatus() {
 // backend probes the peers server-side and caches rounds for a few seconds.
 export async function getFleet() {
   const response = await fetch("/api/fleet");
+  if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+  return await response.json();
+}
+
+// getFleetHistory fetches the fleet sampler's stored readings for one
+// window (issue #36 Tier 2): per-peer gauges and counter deltas in 1-minute
+// (1h/6h/24h) or 15-minute (7d/30d) buckets.
+export async function getFleetHistory(window_) {
+  const response = await fetch(`/api/fleet/history?window=${encodeURIComponent(window_)}`);
   if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
   return await response.json();
 }
@@ -391,11 +401,13 @@ export async function getActivityStats(model) {
 }
 
 // getActivityOverview/getActivityDiagnostics feed the Activity graphs
-// (#1435). params: { window: "1h"|"12h"|"24h"|"7d"|"30d", models: [id...] }.
+// (#1435). params: { window: "1h"|"12h"|"24h"|"7d"|"30d", models: [id...],
+// peer: id } — peer scopes the window to one fleet member's rows.
 function graphQuery(params) {
   const query = new URLSearchParams();
   if (params.window) query.set("window", params.window);
   for (const m of params.models ?? []) query.append("model", m);
+  if (params.peer) query.set("peer", params.peer);
   const url = query.size > 0 ? `?${query}` : "";
   return url;
 }

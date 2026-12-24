@@ -29,14 +29,15 @@ var captureMigrationFS embed.FS
 // cache rows, and a separate one for request/response captures, so large
 // capture blobs never share a file with the activity log.
 type Store struct {
-	db         pools
-	capturesDB pools
-	inMemory   bool
-	activity   *activityRepository
-	cache      *cacheRepository
-	keyValue   *keyValueRepository
-	captures   *captureRepository
-	toolCalls  *toolCallRepository
+	db           pools
+	capturesDB   pools
+	inMemory     bool
+	activity     *activityRepository
+	cache        *cacheRepository
+	keyValue     *keyValueRepository
+	captures     *captureRepository
+	toolCalls    *toolCallRepository
+	fleetHistory *fleetHistoryRepository
 }
 
 var _ store.Store = (*Store)(nil)
@@ -71,14 +72,15 @@ func New(path, capturesPath string) (*Store, error) {
 		return fail(err)
 	}
 	s := &Store{
-		db:         db,
-		capturesDB: capturesDB,
-		inMemory:   db.read == db.write,
-		activity:   &activityRepository{db: db.write, read: db.read},
-		cache:      &cacheRepository{db: db.write, read: db.read},
-		keyValue:   &keyValueRepository{db: db.write, read: db.read},
-		toolCalls:  &toolCallRepository{db: db.write, read: db.read},
-		captures:   captures,
+		db:           db,
+		capturesDB:   capturesDB,
+		inMemory:     db.read == db.write,
+		activity:     &activityRepository{db: db.write, read: db.read},
+		cache:        &cacheRepository{db: db.write, read: db.read},
+		keyValue:     &keyValueRepository{db: db.write, read: db.read},
+		toolCalls:    &toolCallRepository{db: db.write, read: db.read},
+		fleetHistory: &fleetHistoryRepository{db: db.write, read: db.read},
+		captures:     captures,
 	}
 	// Drop cache rows that expired while the process was not running, so a
 	// long-lived database does not accumulate them.
@@ -203,6 +205,11 @@ func (s *Store) Captures() store.CaptureRepository {
 // ToolCalls implements store.Store.
 func (s *Store) ToolCalls() store.ToolCallRepository {
 	return s.toolCalls
+}
+
+// FleetHistory implements store.Store.
+func (s *Store) FleetHistory() store.FleetHistoryRepository {
+	return s.fleetHistory
 }
 
 // IsInMemory implements store.Store.

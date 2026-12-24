@@ -5,6 +5,505 @@ High-level summaries live in [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
+## 2026-12-24 — Back-to-top floating button
+
+**Request.** Any page that scrolls beyond a viewport should have a
+bottom-right control to jump back to the top.
+
+**Change.** New app-level module `components/backToTop.js`, initialized
+once in `main.js` `startApp()`: a fixed circular button (bottom-right,
+theme-var styled, 70 z-index) that appears after ~400px of scrolling
+and smooth-scrolls the scroll host to the top. Hidden at the top and
+on pages that never overflow.
+
+Two environment facts the first version got wrong (caught by the new
+selftest): (1) the app scrolls the `.app-main` container — a 100vh
+shell with `overflow: auto` — not the window, so the listener targets
+that element (falling back to the document); (2) document-level
+scrolling fires its scroll event on `document`, not on
+`document.scrollingElement`. The selftest group constructs the button
+directly (the selftest page never boots the app shell) and inserts a
+temporary 2500px spacer, because earlier groups remove their
+components and leave the page unscrollable — `scrollTo(1200)` would
+clamp to 0 and the button would never appear.
+
+**Tests.** Selftest: hidden at top → visible after scrolling → click
+returns `scrollTop < 50` → hides again. 194/194 on a fresh server.
+
+---
+
+## 2026-12-24 — Percentile jargon → plain words on the Stats graphs
+
+**Request.** The per-model diagnostics footer read "p50 13231ms ·
+p95 15895ms (3)" — unexplained jargon and ugly raw numbers.
+
+**Change.** activityGraphs.js: model cards now read "typical 13.2s ·
+slowest 5% 15.9s · 3 requests" (formatDuration from util/format.js,
+sub-second ms kept), with a hover tooltip explaining both values; the
+Request latency chart caption states the same in words and its
+tooltip labels say "typical" / "slowest 5%"; the prompt-size table's
+context reads "100–900" with a per-cell tooltip ("Typical 400 prefill
+tok/s — 80% of requests ran between 100 and 900 tok/s"). The unused
+speedLine helper was removed. Variable names keep the percentile
+terms (developer-facing); no user-facing p50/p95/p10/p90 remains in
+the graphs card. Verified via playwright with a 13231ms fixture.
+
+**Tests.** Selftest 193/193 (no assertions touched those strings);
+playwright checks: model-lat text + tooltip, latency caption, pt-cell
+tooltips.
+
+---
+
+## 2026-12-24 — Stats tab: section nav, summary on top, collapsible reordered graphs
+
+**Request.** /stats had "too many things": add section jump buttons,
+keep the summary card at the top, reorder the graph sections, rethink
+the prompt-size representation, and make the graphs card collapsible.
+
+**Change.**
+
+- `stats.js`: section nav pills under the heading (Overview / Graphs /
+  Models / Tools & MCP) scrolling to ids on each section
+  (`scroll-margin-top` for clean landing); summary card moved above
+  the graphs card; graphs card keeps its collapse handle.
+- `activityGraphs.js`:
+  - Graph order now traffic → timing → breakdowns: Requests, Tokens,
+    Output by hour, Request latency, Model share, Token ratios,
+    Prompt size vs speed, Routes & Tasks, Per-model diagnostics.
+  - "Prompt size vs speed" redesigned from five stacked bordered
+    boxes (each repeating p10/p50/p90 text) into one compact table:
+    per size bucket, prefill and decode p50 as values over inline
+    bars scaled to the column max, p10/p90 as dim context, sample
+    counts; buckets with no samples drop out. The old
+    `.ag-sizes`/`.ag-prompt-size` styles were removed.
+  - Collapse: a chevron on the controls row folds the card to its
+    header ("Window graphs (collapsed)" hint via CSS ::after),
+    persisted in `stats-graphs-collapsed` localStorage; windows,
+    model chips, menu and body hide while collapsed.
+- Removed-coupling note: the "Speed histograms" graphs-menu entry was
+  removed with the Activity move earlier today; the activity summary
+  histograms always render now.
+
+**Tests.** Selftest: stats layout test (summary before graphs, four
+nav buttons wired to existing ids — note the test harness's custom
+expect has no `.not`), graphs collapse test (class + persistence;
+computed-style assertions are impossible in the selftest page — it
+loads no app stylesheet; the CSS rule was verified in real-UI
+screenshots), prompt-table rendering in the stats screenshot.
+Two real bugs the new tests caught: dropped ×100 on memory/VRAM tile
+percentages, and route mocks silently not applying (playwright glob
+`**/api/*` doesn't match two-segment paths — scripts/dev/
+fleet-screenshot.py now routes via predicate).
+
+**Commands.**
+
+    go build -o build/llama-swap . ; ui-selftest   # 193/193 fresh server
+
+**Verification.** 193/193 selftests; screenshots of expanded
+(nav + summary + reordered graphs + prompt table) and collapsed
+states; semgrep/gitleaks clean.
+
+---
+
+## 2026-12-24 — Window graphs move to the top of Stats
+
+**Request.** The graph set pushed to /activity belongs on /stats
+(the user's call, confirmed: graphs only, placed at the top of the
+page).
+
+**Rationale.** /activity is a request browser (in-flight, table,
+captures); the graphs are aggregate window analytics — Stats is the
+analytics home (model rollups, tools & MCP). Moving the card gives
+each tab a single identity.
+
+**Change.**
+
+- `stats.js`: mounts `ActivityGraphs` at the top (above the summary
+  card), destroys it on page teardown. No peer scoping — the fleet
+  drill-down links still land on the activity table.
+- `activity.js`: graphs card removed; no overview/diagnostics fetches
+  anymore; the speed-histograms toggle coupling with the graphs menu
+  is gone (histograms always render in the activity summary card).
+- `activityGraphs.js`: SECTION_DEFS drops the "histograms"
+  pseudo-entry (its only consumer was the removed activity coupling);
+  the graphs menu now lists the 10 real sections. Doc comment updated
+  to Stats tab.
+
+**Tests.** Selftest: the stats active/inactive group gains an
+assertion that the graphs card mounts above the summary; the fleet
+drill-down group now asserts the activity page does NOT fetch
+overview/diagnostics and still sends peer+model on the list request;
+the graphs component group (window switcher, menu hide/restore) is
+mount-level and unchanged — 192/192 on a fresh server. Verified the
+new layout with a mocked-stats screenshot (graphs lead, tables and
+Tools & MCP below).
+
+**Commands.**
+
+    go build -o build/llama-swap . ; ui-selftest   # 192/192 fresh server
+    python3 scripts/dev/fleet-screenshot.py …      # stats check inline in session
+
+---
+
+## 2026-12-24 — Fleet UI redesign (sparkDash visual language)
+
+**Request.** The fleet page read as a mess next to sparkDash's
+screenshot: bordered boxes nested in cards, sparkline charts with
+disconnected value text, one blue hue for everything, stacked text
+lines (Disk / Loaded / GPU / catalog / models).
+
+**What sparkDash does differently (from its screenshot):** labeled
+metric bars (label left, value right, colored proportion bar), big
+bold numerals for headline stats, small uppercase gray labels, one hue
+per quantity reused everywhere, whitespace + hairlines instead of
+boxes-in-boxes, and a tinted model pill footer.
+
+**Change.**
+
+- Peer cards rebuilt: status dot + name + status pill in the header
+  (version right-aligned, hairline under), borderless count pairs
+  (req / in tok / out tok / cached), then labeled metric bars —
+  MEMORY, VRAM, GPU TEMP, GPU, CPU, DISK (memory first, sparkDash
+  order; unified-memory systems fold RAM+VRAM; DISK only when
+  reported). Each bar row: label, 72px inline trend sparkline, value,
+  5px proportion bar in the metric's hue. Temperature shifts
+  amber → red at the 90 °C critical threshold.
+- Decode headline: big amber numeral + tok/s in a hairline-topped
+  footer next to the loaded-model pills; configured models stay gray
+  pills; GPU names and catalog drop to small muted lines.
+- Fleet KPI tiles: small uppercase label, 1.6rem value with unit
+  suffix, soft area chart (polygon fill at 14% opacity — no SVG
+  gradient-id juggling), in a responsive auto-fit tile grid.
+- Metric hues as CSS custom properties on `.page-fleet`, reused by
+  bars, sparklines and tiles; everything is theme-variable based so
+  light and dark both read clean (screenshots taken in both).
+- `scripts/dev/fleet-screenshot.py`: playwright helper that mocks
+  `/api/fleet*` and screenshots the page (any theme) — how the before/
+  after images for this entry were produced.
+
+**Tests.** Selftest hardware assertions rewritten for the metric-bar
+markup (row order, values, bar widths, hues, sparkline presence;
+sparse single-tick peers keep bars without sparklines; unified peers
+have no VRAM row; box-a without a models array has no decode headline,
+hot-box's 92 °C bar goes critical). Count-box, KPI-tile, findings,
+history and drill-down assertions unchanged where markup survived.
+191/191 on a freshly built server; semgrep/gitleaks clean; Go suite
+untouched by this change.
+
+**Command gotcha.** The binary embeds `ui_dist/` — after any UI edit,
+`go build` before `ui-selftest`/screenshots, and verify the served
+fleet.js actually contains the new markers. A stale server on 8081
+faked one green run earlier in this branch.
+
+---
+
+## 2026-12-24 — Peer dashboard links on fleet cards
+
+**Request.** Clicking a peer's name on /fleet should open the peer's
+dashboard in a new tab (the proxy URLs exist in the peer config).
+
+**Change.** `/api/fleet` rows gain `url` — the peer's proxy URL with
+any embedded userinfo (`user:pass@`) stripped, so credentials never
+echo into a browser payload or an href (fleet.go `peerDashboardURL`).
+`fleet.js` renders the peer name as an `<a target="_blank"
+rel="noopener noreferrer">` when a URL exists; peers without one stay
+plain text. Exposure note: `/api/fleet` is operator-grant only and the
+operator configured these URLs anyway; API keys remain server-side.
+
+**Tests.** fleet_test.go: a peer with `http://user:hunter2@…` in its
+config asserts the password never appears in the body while the
+stripped URL does; the live peer's URL must be present. Selftest: name
+is a new-tab link with `noopener noreferrer`, unreachable peers link
+too, peers without a URL stay plain; 191/191 on a fresh server.
+gosec 0 x3 GOOS; semgrep/gitleaks clean. The unreleased CHANGELOG
+entry claiming "proxy URLs never reach the browser" was amended.
+
+**Commands.**
+
+    go test -run TestServer_Fleet ./internal/server/
+    gosec GOOS=linux/darwin/windows; aidc-scan
+    go build -o build/llama-swap . ; ui-selftest   # 191/191
+
+---
+
+## 2026-12-24 — Fleet stat boxes + Tools & MCP dummy-data seeder
+
+**Request.** (1) On /fleet, the per-peer stat line ("6.2k requests
+43.7M in 2.1M out 267.4M cached 41.3 t/s") should be smaller
+count-style boxes. (2) The Tools & MCP section wasn't showing — asked
+for dummy data to preview it.
+
+**Diagnosis.** (2) is not a regression: the Tools & MCP card lives on
+the **Stats tab** (`stats.js`, fetches `/api/metrics/tools?limit=20`)
+and renders a "No tool activity recorded yet" hint until real tool
+traffic is recorded — the instance simply had none.
+
+**Change.**
+
+- `fleet.js`/`newpages.css`: per-peer detail line is now a row of
+  `.fleet-stat` boxes (value over tiny uppercase label: req, in tok,
+  out tok, cached, t/s — the last only when the peer reports a
+  per-model speed). Selftest pins box values for box-a (4 boxes) and
+  hot-box (5 incl. 30.0 t/s).
+- `scripts/dev/seed-tool-stats.py` (python3 stdlib): appends dummy
+  activity rows (metered chat, mixed 200/429/500, local + peer routes,
+  token/timing realism) and `tool_calls` observations (offered + called
+  with MCP-style names grouped by the recorder's convention —
+  `mcp__server__tool` -> `mcp:server`, `prefix__tool` -> `prefix`, bare
+  -> `local`; targets mirroring `toolTarget`'s known-keys list).
+  Verified against a DB built from the repo's own migrations: the API's
+  exact aggregate queries return ranked data (91 called / 116 offered).
+
+**Commands.**
+
+    python3 scripts/dev/seed-tool-stats.py --db <store.path> [--requests 40] [--days 7]
+    go build -o build/llama-swap . && ui-selftest   # 190/190 fresh server
+
+**Verification.** 190/190 selftests on a verified-fresh server; full
+Go suite passes; semgrep/gitleaks clean (bandit not installed in this
+container; the script is stdlib-only, parameterized SQL, no shell).
+
+---
+
+## 2026-12-23 — Fleet history tiers, band charts, error/delta chips (issue #36 Tier 2)
+
+**Request.** Issue #36's survey deferred three "medium" items behind
+server-side history: (4) metrics history tiers with a range switcher,
+(5) median + min/max band charts, (6) error counts and per-poll deltas
+instead of cumulative totals. Implemented all three. The Tier 3 items
+were recorded as **aspirational sparkDash-inspired ideas only — not the
+project's roadmap** (`plans/tier3-issue-drafts.md`); nothing was filed
+and none of them are planned.
+
+**Change.**
+
+- Store (new `store.FleetHistoryRepository`, migration
+  `00014_create_fleet_history.sql`):
+  - `fleet_history`: one row per (peer, minute) — folded gauges from
+    the peer's latest performance tick (avg GPU temp over GPUs that
+    report one, summed GPU memory, latest sys memory/disk) plus
+    cumulative `requests`/`http_errors` counters, and a `live` flag so
+    a failed probe is a downtime row rather than a zero-load reading.
+    Rows where the counters are unknown (dead probe, or stats endpoint
+    down while performance answered) store -1 sentinels instead of 0 —
+    storing 0 would make the next live round's delta spike to the
+    peer's whole lifetime count (fresh-eyes H1).
+  - `fleet_history_15m`: sum/count rollups (exact averages at read
+    time), max temp for hotspots, last counter values. Dead samples
+    increment `dead` only — diluting live averages with zeros would
+    fake a fleet-wide outage — and pass -1 counter sentinels so the
+    bucket's last values survive a downed peer. Re-inserting a minute
+    replaces the raw row and skips the fold (bucket counts minutes,
+    not probes — fresh-eyes M1), keeping the minute's first reading.
+  - `History` computes per-point req/min and err/min from counter
+    deltas, seeded with one baseline row before the window so the
+    first point has a real rate (no baseline = rates 0). Negative
+    deltas (peer restart resets counters) clamp to 0. The rollup read
+    projects sums into the same shape the raw tier scans.
+  - `Prune` deletes raw < 48 h and rollups < 30 d; the sampler calls
+    it every round.
+- Server (`internal/server/fleethistory.go`): a background sampler
+  started in `New`, stopped by `shutdownCtx` (hot config reloads
+  rebind it). Every minute it probes each configured peer's
+  control-plane only (`api/metrics/stats` + `api/performance`, same
+  timeouts/concurrency as the fleet page, overlap-guarded so a slow
+  round skips a tick) and inserts one sample. Endpoint
+  `GET /api/fleet/history?window=1h|6h|24h|7d|30d` (operator): short
+  windows read raw (60 s buckets), 7d/30d read rollups (900 s).
+- `/api/metrics/stats` gains `total_http_errors`
+  (SUM(resp_status_code >= 400)).
+- UI (`fleet.js`, `api.js`, `newpages.css`):
+  - History card between findings and the peer grid: 1H/6H/24H/7D/30D
+    tabs (reuses `ag-window-btn`), one band chart per metric (GPU
+    TEMP, GPU UTIL, MEMORY, VRAM, DECODE, REQ/MIN, ERR/MIN) — median
+    line over a min/max band across live peers per bucket; metrics
+    with no data drop out; a hint explains the per-minute fill-in when
+    empty. 60 s poll, own request-id guard.
+  - Totals strip: Errors chip (sum of peers' `total_http_errors` —
+    older peer builds report nothing and count as 0) and Req/min chip
+    from consecutive poll rounds, showing "—" until two rounds >= 30 s
+    apart so the 4 s server cache can't fabricate a huge rate.
+
+**Tests.** `TestStore_FleetHistoryTiers` (replace-on-same-minute with
+single rollup fold, raw rates incl. baseline seeding, live→dead→live
+outage recovery pinning no lifetime-count spike (fresh-eyes H1),
+rollup averages with dead excluded + max temp + counter-last, tier/
+range validation, both prunes) and
+`TestServer_FleetHistory_SamplerAndEndpoint` (round against a live
+and a dead stub peer: latest-tick folding incl. unreported temps,
+dead peer row, endpoint tiers, 400 on bad windows). Route table test
+gains `GET /api/fleet/history`. Stats test asserts the error count
+(filtered + unfiltered). Selftest: history card (tabs, 7 band charts,
+median labels, window switch refetch) and the totals chips; 189/189.
+`TestNosecLedgerInSync` forced a ledger update for the two new G202
+markers (docs/gosec-suppressions.md, 118 -> 120).
+
+Fresh-eyes review outcomes (all fixed, none deferred): H1 dead/partial
+probe rows poisoned raw-tier rates → -1 counter sentinels + carry-
+forward rate guard; M1 rollup fold double-counted re-inserted minutes →
+existence check makes the fold idempotent; M2 band pickers treated
+valid zero readings (idle util, quiet minutes) as missing → only temp/
+decode keep their 0 sentinels; L1 rollup sentinel off-by-one after a
+fully-dead bucket → covered by the prev<0 guard; L2 dead atomic overlap
+guard removed (round runs inline in the ticker goroutine); L3 history
+card visibility fought between the 10 s and 60 s polls → the fleet
+render owns it via a peer-count gate.
+
+**Commands.**
+
+    go test ./internal/...                       # 737 in the two touched packages
+    gosec GOOS=linux/darwin/windows              # 0 issues (after G104 fixes)
+    aidc-scan                                    # clean
+    go build -o build/llama-swap . && ui-selftest # 189/189 on a fresh server
+
+**Verification.** All internal tests pass; coverage on new Go code:
+InsertSample 89.5%, History 91.9%, fleetHistoryRound 85.3%,
+fleetSamplePeer 96.9%, foldLatestTick 96.4%, handleAPIFleetHistory
+81.8%; gosec clean on all three GOOS; aidc-scan clean.
+
+---
+
+## 2026-12-23 — Fleet KPI strip, health findings, peer activity drill-down (issue #36)
+
+**Request.** Issue #36 asks which ideas to adopt from sparkDash for the
+/fleet page. A survey in the issue recommended starting with the
+"Tier 1" slice: a fleet KPI strip with averages + trends, health
+findings from data already in the payload, and per-peer drill-down
+into activity. Implemented that slice.
+
+**Change.**
+
+- `ui_dist/js/pages/fleet.js`:
+  - Fleet KPI strip (`.fleet-kpis` card under the totals): average
+    GPU temp, GPU util, pool-based MEMORY and VRAM percentages and
+    decode t/s over live peers, each with a trend sparkline. Samples
+    live in a module-level 90-sample ring (≈15 min at the 10 s poll)
+    so revisiting the page continues the trends. Memory percentages
+    are pool-based (Σused/Σtotal), and unified-memory pools count
+    once — summing them as VRAM too would double the fleet's bytes.
+    Percent ratios plot scaled ×100 (a fresh-eyes review caught the
+    first version plotting 0–1 ratios against a 0–100 pin: flat
+    lines).
+  - Health findings (`.fleet-findings` row): warn/critical chips per
+    peer — unreachable, GPU temp ≥85/≥90 °C, RAM/VRAM ≥90/≥97 %,
+    disk <10/<5 % free, >1 loaded model, catalog `lastError` — each
+    linking to `#/activity?peer=<id>`. Only payload-derived rules;
+    the sparkDash rules that need SSH/sysfs (Xid/OOM, SMART, RoCE,
+    link speed) have no HTTP equivalent and are deliberately absent.
+  - Drill-down: peer card heads get an Activity link
+    (`#/activity?peer=<id>`); loaded-model chips link with the model
+    too (`#/activity?peer=<id>&model=<id>` — the peer-local id
+    matches the row's stored model_id). `FleetPage` now exposes
+    `refresh()` (selftest drives a second poll round without waiting
+    10 s).
+- `ui_dist/js/pages/activity.js`: reads `peer`/`model` from the route
+  hash (`#/activity?peer=…`) once at mount (the router remounts on
+  hash-path change) and pins the table and graphs.
+- `ui_dist/js/components/activityTable.js`: `peer` option → `?peer=`
+  on list requests; pinned scopes named in the table title; the
+  in-flight panel is labeled "all peers" when peer-pinned (entries
+  carry no peer id, so it cannot be scoped — labeled, not faked).
+- `ui_dist/js/components/activityGraphs.js`: `peer` option forwarded
+  to overview/diagnostics.
+- `ui_dist/js/api.js`: `getActivity`/`graphQuery` send `peer`.
+- `internal/store/activity.go`: `ActivityFilter.PeerID`.
+- `internal/store/sqlite/activity.go`: `activityWhere` gains a
+  parameterized `peer_id = ?` term; `activityRecordedModels` takes
+  the peer scope (filter applied before grouping so the recursive
+  pair-walk's index seeks are unchanged).
+- `internal/store/sqlite/activity_diagnostics.go`: forwards the
+  scope.
+- `internal/server/apigroup.go`: `parseActivityQuery` and
+  `activityGraphWindow` parse `?peer=` (trimmed; unknown ids just
+  match no rows, same as `model`).
+- CSS: KPI chips, finding chips (warn amber / critical red), the
+  Activity link, and `a.fleet-loaded-model` hover.
+
+**Tests.** Go: `TestServer_APIMetricsActivityPeerFilter` (peer alone,
+combined with model, no-overlap and unknown-peer cases),
+`TestServer_ActivityOverviewPeerFilter` (graph window scoping +
+recorded models), `TestActivity_RecordedModelsMatchesFullScan` now
+also covers the scoped variant. Selftest: hot-box fixture (hot GPU,
+tight RAM, nearly-full disk, 2 loaded models, catalog error) drives
+KPI values ((66+51+50+92)/4 = 65 °C etc.), findings order/content,
+trend-line rendering and the drill-down hrefs; a new activity-page
+group asserts the hash params reach the list/overview requests. Note:
+an earlier "183/183 all green" run was an artifact of a stale server
+already listening on 8081 serving the old embedded UI — the fresh run
+is 187/187 (a fresh-eyes reviewer hit the real failures and traced
+the stale-server cause; also fixed their M1 trend-scale, L1 dead
+destructure, L2 VRAM-only hide condition, L3 in-flight label).
+
+**Commands.**
+
+    go test ./internal/...
+    go build -o build/llama-swap . && (server on 8081)
+    python3 scripts/ci/ui-selftest.py --url http://127.0.0.1:8081  # 187/187
+    gosec (GOOS=linux/darwin/windows)  # 0 issues
+    aidc-scan                           # clean
+
+**Verification.** 735 Go tests in internal; 187/187 selftests; gosec
+clean on all three GOOS values; `aidc-scan` clean (semgrep, gitleaks,
+gosec).
+
+---
+
+## 2026-12-23 — Unified-memory fleet cards (GB10/DGX Spark)
+
+**Reported.** On GB10/DGX Spark-class boxes there is no separate VRAM —
+the GPU uses system memory — so the fleet card's RAM + VRAM pair is
+redundant there, while discrete-GPU boxes genuinely need both.
+
+**Fix.** Per-peer detection in the fleet render: when the GPU memory
+total matches the system memory total within 5%, the RAM + VRAM cards
+collapse into one full-width MEMORY (UNIFIED) card (same series/scale
+as RAM), and GPU util pairs with CPU in row 2 — the 2-column spark
+grid stays even (TEMP wide / CPU|GPU / MEM wide). Discrete peers are
+unchanged (TEMP / CPU|RAM / VRAM|GPU).
+
+The perf stream carries no unified/integrated flag, and the hardware
+catalog's `memory.kind` is not reliably populated across detectors
+(DRM detect labels NVIDIA cards "shared_system" when sysfs
+`mem_info_vram_total` reads 0), so the comparison uses the reported
+totals themselves — which is exactly what the cards would display.
+
+**Tests.** Selftest fleet mock gains spark-box (GB10-style, GPU total
+== system total): asserts the 4-card layout, wide TEMP/MEM cards,
+no VRAM text; mini-box (sparse) kept with distinct totals. 183/183
+selftests; `aidc-scan` clean.
+
+---
+
+## 2026-12-23 — Graph menu clipping, fleet sparse-peer fallback, histograms toggle
+
+**Reported.** (1) /fleet showed only CPU and RAM. (2) The graph
+show/hide menu was confined inside the graphs card — with fewer
+sections visible the card shrank and the menu got cut off. (3) The
+Prompt Processing / Token Generation histograms should be part of the
+toggling.
+
+**Cause and fix.**
+1. gpu_stats from peers on older builds holds only latest-tick values,
+   so the VRAM/GPU/TEMP series had <2 points and `sparkCard` dropped
+   the cards. `sparkCard` now renders from a single reading (current
+   value only, hover notes the missing history); trend lines still
+   require 2+ points. Also fixed a double label: `sparkSVG` emitted
+   `.fleet-spark-now` and `sparkCard` added a second one.
+2. `.card { overflow: hidden }` clipped the popover; the graphs card
+   overrides to `overflow: visible`. Verified on a 351px card: the
+   408px popover renders fully (extendsPastCard true), overlaying the
+   cards below.
+3. `graphSectionsHidden` moved to module scope and exported;
+   SECTION_DEFS gains "Speed histograms"; pages/activity.js toggles
+   `.activity-histograms` in the stats card from a subscription.
+
+**Tests.** Fleet mock gains mini-box (single-tick sys+gpu history):
+5 current-value cards, no `.fleet-spark-line`, labels asserted;
+totals updated (2/4 live, 45 requests). 182/182 selftests;
+`aidc-scan` clean.
+
+---
+
 ## 2026-12-23 — Activity graphs: show/hide menu
 
 **What.** The graphs card gains a sliders-icon menu (top right,
