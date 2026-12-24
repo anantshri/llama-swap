@@ -812,6 +812,28 @@ table td { padding: 0.5rem; }
    popover can extend past the card edge when the card is short. */
 .activity-graphs { margin: 1rem 0 1rem; padding: 0.75rem; overflow: visible; }
 .ag-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; margin-bottom: 0.75rem; }
+
+/* Collapsed graphs card: only the header row (chevron + hint) remains. */
+.activity-graphs.ag-collapsed .ag-windows,
+.activity-graphs.ag-collapsed .ag-models,
+.activity-graphs.ag-collapsed .ag-sections,
+.activity-graphs.ag-collapsed .ag-body { display: none; }
+.activity-graphs.ag-collapsed .ag-controls { margin-bottom: 0; }
+.activity-graphs.ag-collapsed .ag-controls::after { content: "Window graphs (collapsed)"; font-size: 0.72rem; color: var(--color-txtsecondary); }
+.activity-graphs [data-collapse-toggle] svg { transition: transform 0.15s ease; }
+
+/* Prompt size vs speed: one compact table, p50 over inline bars. */
+.ag-pt-table { width: 100%; border-collapse: collapse; font-size: 0.78rem; }
+.ag-pt-table th { text-align: left; font-size: 0.62rem; text-transform: uppercase; letter-spacing: 0.07em; color: var(--color-txtsecondary); padding: 0.15rem 0.5rem 0.15rem 0; font-weight: 600; }
+.ag-pt-table td { padding: 0.3rem 0.5rem 0.3rem 0; border-top: 1px solid var(--color-border, #444); vertical-align: middle; }
+.ag-pt-size { font-weight: 600; white-space: nowrap; color: var(--color-txtmain); }
+.ag-pt-cell { min-width: 9rem; }
+.ag-pt-line { display: flex; align-items: center; gap: 0.45rem; }
+.ag-pt-val { font-weight: 600; font-variant-numeric: tabular-nums; min-width: 2.6rem; color: var(--color-txtmain); }
+.ag-pt-track { flex: 1; height: 5px; border-radius: 999px; background: color-mix(in srgb, var(--color-txtsecondary, #888) 22%, transparent); overflow: hidden; }
+.ag-pt-fill { height: 100%; border-radius: 999px; }
+.ag-pt-ctx { font-size: 0.66rem; color: var(--color-txtsecondary); white-space: nowrap; }
+.ag-pt-samples { color: var(--color-txtsecondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .ag-windows { display: inline-flex; border: 1px solid var(--color-border, #444); border-radius: 6px; overflow: hidden; }
 .ag-window-btn {
   appearance: none; border: none; background: transparent; color: var(--color-txtsecondary);
@@ -870,9 +892,8 @@ table td { padding: 0.5rem; }
 .ag-bar-value { text-align: right; color: var(--color-txtsecondary); font-variant-numeric: tabular-nums; }
 .ag-speed-row { display: flex; align-items: baseline; gap: 0.6rem; font-size: 0.78rem; padding: 0.1rem 0; }
 .ag-speed-vals strong { font-variant-numeric: tabular-nums; }
-.ag-sizes { display: grid; grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr)); gap: 0.6rem; }
-.ag-prompt-size { border: 1px solid var(--color-border, #444); border-radius: 6px; padding: 0.4rem 0.6rem; }
-.ag-prompt-range { font-size: 0.72rem; color: var(--color-txtsecondary); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 0.2rem; }
+/* (the old .ag-sizes/.ag-prompt-size box styles were replaced by the
+   .ag-pt-table prompt-size table — see the block near .ag-controls) */
 .ag-model-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr)); gap: 0.6rem; }
 .ag-model-card { border: 1px solid var(--color-border, #444); border-radius: 6px; padding: 0.45rem 0.6rem; font-size: 0.78rem; }
 .ag-model-name { display: inline-flex; align-items: center; gap: 0.4rem; font-weight: 600; margin-bottom: 0.3rem; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

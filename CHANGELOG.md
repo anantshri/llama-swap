@@ -11,6 +11,16 @@ Long-form entries with full context live in
 ## [Unreleased]
 
 ### Changed
+- **Stats tab restructure**: the summary card leads, with a section
+  nav under the heading (Overview / Graphs / Models / Tools & MCP)
+  that scrolls to each section. The window graphs card below the
+  summary is now **collapsible** to just its header (chevron, state
+  persists per browser), its sections are reordered (traffic first:
+  requests, tokens, output-by-hour; then latency, model share, token
+  ratios, prompt performance, routes/tasks, per-model diagnostics),
+  and "Prompt size vs speed" is redesigned from stacked per-bucket
+  boxes into one compact table (size, prefill and decode p50 over
+  inline bars scaled per column, p10/p90 context, samples).
 - **Window graphs moved from Activity to Stats** (top of the page):
   the requests/tokens/latency/heatmap/model-share/ratios/prompt/
   routes/tasks/per-model diagnostics card (with its 1h–30d window

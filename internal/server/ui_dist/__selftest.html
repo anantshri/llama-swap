@@ -981,12 +981,18 @@
             expect(page.el.querySelector("[data-inactive-count]").textContent).toContain("(1)");
             expect(page.el.querySelector("[data-inactive-wrap]").style.display).toBe("");
           });
-          await atest("window graphs lead the stats page (moved from Activity)", () => {
+          await atest("stats page layout: summary first, graphs, section nav", () => {
             const graphsMount = page.el.querySelector("[data-graphs]");
             expect(graphsMount.querySelector(".activity-graphs")).toBeTruthy();
-            // the graphs card sits before the summary card in the DOM
+            // overview summary leads; graphs follow it
             const summary = page.el.querySelector("[data-summary]");
-            expect(!!(graphsMount.compareDocumentPosition(summary) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+            expect(!!(summary.compareDocumentPosition(graphsMount) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+            // section nav jumps: four buttons wired to real element ids
+            const navTargets = [...page.el.querySelectorAll("[data-nav-target]")].map((b) => b.getAttribute("data-nav-target"));
+            expect(navTargets).toEqual(["stats-overview", "stats-graphs", "stats-models", "stats-tools"]);
+            for (const id of navTargets) {
+              expect(document.getElementById(id) !== null).toBe(true);
+            }
           });
           page.destroy();
           page.el.remove();
@@ -1530,6 +1536,7 @@
           // cascade into false failures.
           localStorage.removeItem("activity-graph-window");
           localStorage.removeItem("activity-graph-hidden");
+          localStorage.removeItem("stats-graphs-collapsed");
           window.fetch = function (url) {
             const u = String(url);
             if (u.includes("/api/metrics/overview")) {
@@ -1596,6 +1603,21 @@
             await settle(() => seen.some((u) => u.includes("window=30d")));
             expect(seen.some((u) => u.includes("window=30d"))).toBeTruthy();
             expect([...graphs.el.querySelectorAll(".ag-window-btn")].pop().className).toContain("ag-window-active");
+          });
+          await atest("collapse toggle folds the card to its header (persisted)", async () => {
+            const btn = graphs.el.querySelector("[data-collapse-toggle]");
+            btn.click();
+            await settle(() => graphs.el.classList.contains("ag-collapsed"));
+            // The selftest page does not load the app stylesheet, so this
+            // asserts the functional contract (class + persistence); the
+            // .ag-collapsed CSS rule itself is verified in the real UI.
+            expect(graphs.el.classList.contains("ag-collapsed")).toBe(true);
+            expect(localStorage.getItem("stats-graphs-collapsed")).toBe("true");
+            btn.click();
+            await settle(() => !graphs.el.classList.contains("ag-collapsed"));
+            expect(graphs.el.classList.contains("ag-collapsed")).toBe(false);
+            // restore hermetic state for later groups
+            localStorage.removeItem("stats-graphs-collapsed");
           });
           graphs.destroy();
           graphs.el.remove();

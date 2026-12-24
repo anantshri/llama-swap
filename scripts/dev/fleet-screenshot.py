@@ -104,7 +104,7 @@ def main() -> int:
             else:
                 route.continue_()
 
-        page.route("**/api/*", route_handler)
+        page.route(lambda url: "/api/" in url, route_handler)
         page.on("console", lambda m: print("console:", m.type, m.text) if m.type == "error" else None)
         page.goto(args.url + "/ui/#/fleet")
         if args.theme:

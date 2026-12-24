@@ -5,6 +5,57 @@ High-level summaries live in [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
+## 2026-12-24 — Stats tab: section nav, summary on top, collapsible reordered graphs
+
+**Request.** /stats had "too many things": add section jump buttons,
+keep the summary card at the top, reorder the graph sections, rethink
+the prompt-size representation, and make the graphs card collapsible.
+
+**Change.**
+
+- `stats.js`: section nav pills under the heading (Overview / Graphs /
+  Models / Tools & MCP) scrolling to ids on each section
+  (`scroll-margin-top` for clean landing); summary card moved above
+  the graphs card; graphs card keeps its collapse handle.
+- `activityGraphs.js`:
+  - Graph order now traffic → timing → breakdowns: Requests, Tokens,
+    Output by hour, Request latency, Model share, Token ratios,
+    Prompt size vs speed, Routes & Tasks, Per-model diagnostics.
+  - "Prompt size vs speed" redesigned from five stacked bordered
+    boxes (each repeating p10/p50/p90 text) into one compact table:
+    per size bucket, prefill and decode p50 as values over inline
+    bars scaled to the column max, p10/p90 as dim context, sample
+    counts; buckets with no samples drop out. The old
+    `.ag-sizes`/`.ag-prompt-size` styles were removed.
+  - Collapse: a chevron on the controls row folds the card to its
+    header ("Window graphs (collapsed)" hint via CSS ::after),
+    persisted in `stats-graphs-collapsed` localStorage; windows,
+    model chips, menu and body hide while collapsed.
+- Removed-coupling note: the "Speed histograms" graphs-menu entry was
+  removed with the Activity move earlier today; the activity summary
+  histograms always render now.
+
+**Tests.** Selftest: stats layout test (summary before graphs, four
+nav buttons wired to existing ids — note the test harness's custom
+expect has no `.not`), graphs collapse test (class + persistence;
+computed-style assertions are impossible in the selftest page — it
+loads no app stylesheet; the CSS rule was verified in real-UI
+screenshots), prompt-table rendering in the stats screenshot.
+Two real bugs the new tests caught: dropped ×100 on memory/VRAM tile
+percentages, and route mocks silently not applying (playwright glob
+`**/api/*` doesn't match two-segment paths — scripts/dev/
+fleet-screenshot.py now routes via predicate).
+
+**Commands.**
+
+    go build -o build/llama-swap . ; ui-selftest   # 193/193 fresh server
+
+**Verification.** 193/193 selftests; screenshots of expanded
+(nav + summary + reordered graphs + prompt table) and collapsed
+states; semgrep/gitleaks clean.
+
+---
+
 ## 2026-12-24 — Window graphs move to the top of Stats
 
 **Request.** The graph set pushed to /activity belongs on /stats

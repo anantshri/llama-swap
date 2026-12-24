@@ -28,6 +28,9 @@ const WINDOWS = [
 // card's speed histograms (wired by pages/activity.js); the rest are graph
 // sections. Routes and Tasks render in one grid cell but toggle separately.
 export const graphSectionsHidden = persistent("activity-graph-hidden", []);
+// The whole graphs card collapses to its header on the Stats tab; the
+// choice persists per browser.
+export const graphsCollapsed = persistent("stats-graphs-collapsed", false);
 // Guard against a corrupted (non-array) persisted value blanking the card.
 if (!Array.isArray(graphSectionsHidden.get())) graphSectionsHidden.set([]);
 
@@ -98,6 +101,9 @@ export function ActivityGraphs({ peer = "" } = {}) {
   const root = el(`
     <div class="card activity-graphs">
       <div class="ag-controls">
+        <button class="activity-icon-btn" data-collapse-toggle title="Collapse graphs">
+          <svg class="icon-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+        </button>
         <div class="ag-windows" data-windows role="tablist" aria-label="Time window"></div>
         <div class="ag-models" data-models></div>
         <div class="ag-sections" data-sections>
@@ -117,6 +123,20 @@ export function ActivityGraphs({ peer = "" } = {}) {
   const modelsEl = root.querySelector("[data-models]");
   const bodyEl = root.querySelector("[data-body]");
   const sectionsBtn = root.querySelector("[data-sections-toggle]");
+  const collapseBtn = root.querySelector("[data-collapse-toggle]");
+
+  // applyCollapsed folds the card to its header row: windows, model chips,
+  // the sections menu and the body hide; the chevron stays as the handle.
+  function applyCollapsed() {
+    const collapsed = graphsCollapsed.get();
+    root.classList.toggle("ag-collapsed", collapsed);
+    collapseBtn.title = collapsed ? "Expand graphs" : "Collapse graphs";
+    collapseBtn.querySelector("svg").style.transform = collapsed ? "rotate(-90deg)" : "";
+  }
+  collapseBtn.addEventListener("click", () => {
+    graphsCollapsed.update((v) => !v);
+    applyCollapsed();
+  });
   const sectionsPop = root.querySelector("[data-sections-pop]");
 
   function renderWindows() {
@@ -428,12 +448,34 @@ export function ActivityGraphs({ peer = "" } = {}) {
       ) + `<div class="ag-dim">ms per request; the translucent bar behind each p50 bar is p95</div>`);
     }
 
-    // prompt sizes with prefill/decode speeds.
-    const sizes = (diagnostics.prompt_sizes ?? []).map((p) => {
-      const range = p.min_tokens === 0 ? "< 1k" : `≥ ${compact(p.min_tokens)}`;
-      return `<div class="ag-prompt-size"><div class="ag-prompt-range">${range} tokens</div>` +
-        speedLine("Prefill", p.prefill, "tok/s") + speedLine("Decode", p.decode, "tok/s") + `</div>`;
-    }).join("");
+    // prompt sizes with prefill/decode speeds: a compact table — one row
+    // per size bucket, p50 as the value over an inline bar scaled to the
+    // column max, p10/p90 as dim context, samples at the end.
+    const sizeRows = (diagnostics.prompt_sizes ?? []).filter(
+      (p) => (p.prefill?.samples ?? 0) + (p.decode?.samples ?? 0) > 0,
+    );
+    let prompt = "";
+    if (sizeRows.length > 0) {
+      const maxP = Math.max(...sizeRows.map((p) => (p.prefill?.samples ? p.prefill.p50 : 0)), 1e-9);
+      const maxD = Math.max(...sizeRows.map((p) => (p.decode?.samples ? p.decode.p50 : 0)), 1e-9);
+      const speedCell = (label, s, max, hue) => {
+        const on = (s?.samples ?? 0) > 0;
+        const ctx = on ? `p10 ${s.p10.toFixed(0)} · p90 ${s.p90.toFixed(0)}` : "—";
+        return `<td class="ag-pt-cell"><div class="ag-pt-line"><span class="ag-pt-val">${on ? compact(s.p50) : "—"}</span>` +
+          `<div class="ag-pt-track"><div class="ag-pt-fill" style="width:${on ? ((s.p50 / max) * 100).toFixed(1) : 0}%;background:${hue}"></div></div></div>` +
+          `<span class="ag-pt-ctx">${escapeHtml(ctx)}</span></td>`;
+      };
+      const rows = sizeRows.map((p) => {
+        const range = p.min_tokens === 0 ? "&lt; 1k" : `≥ ${compact(p.min_tokens)}`;
+        const samples = (p.prefill?.samples ?? 0) + (p.decode?.samples ?? 0);
+        return `<tr><td class="ag-pt-size">${range}</td>` +
+          speedCell("prefill", p.prefill, maxP, "#8b5cf6") +
+          speedCell("decode", p.decode, maxD, "#10b981") +
+          `<td class="ag-pt-samples">${nf.format(samples)}</td></tr>`;
+      }).join("");
+      prompt = section("Prompt size vs speed",
+        `<table class="ag-pt-table"><thead><tr><th>Size</th><th>Prefill tok/s</th><th>Decode tok/s</th><th>Samples</th></tr></thead><tbody>${rows}</tbody></table>`);
+    }
 
     // per-model cards.
     const cards = (diagnostics.models ?? []).map((m, i) => {
@@ -451,7 +493,7 @@ export function ActivityGraphs({ peer = "" } = {}) {
     return {
       ratios: section("Token ratios", `<div class="ag-bars">${ratios}</div>`),
       latency,
-      prompt: sizes ? section("Prompt size vs speed", `<div class="ag-sizes">${sizes}</div>`) : "",
+      prompt,
       routes: statusGroups("Routes", diagnostics.routes),
       tasks: statusGroups("Tasks", diagnostics.tasks),
       models: cards ? section("Per-model diagnostics", `<div class="ag-model-cards">${cards}</div>`) : "",
@@ -521,6 +563,8 @@ export function ActivityGraphs({ peer = "" } = {}) {
     // neighbors instead of stacking ten full-width rows; empty sections
     // drop out so the grid stays even. Hidden sections (graph menu) drop
     // out too; Routes and Tasks share a cell, shown while either is on.
+    // Order: traffic (requests/tokens/heatmap) first, timing and model
+    // mix next, then prompt performance, origins, and per-model detail.
     const hidden = new Set(hiddenSections.get());
     const routesCell = [
       hidden.has("routes") ? "" : (dg.routes ?? ""),
@@ -529,8 +573,8 @@ export function ActivityGraphs({ peer = "" } = {}) {
     const cells = [
       ["requests", ov.requests, false],
       ["tokens", ov.tokens, false],
-      ["latency", dg.latency, false],
       ["heatmap", ov.heatmap, false],
+      ["latency", dg.latency, false],
       ["donut", ov.donut, false],
       ["ratios", dg.ratios, false],
       ["prompt", dg.prompt, false],
@@ -553,6 +597,7 @@ export function ActivityGraphs({ peer = "" } = {}) {
   ];
 
   renderWindows();
+  applyCollapsed();
   refresh();
 
   return {
