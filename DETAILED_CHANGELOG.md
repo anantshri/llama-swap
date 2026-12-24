@@ -5,6 +5,46 @@ High-level summaries live in [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
+## 2026-12-24 — Window graphs move to the top of Stats
+
+**Request.** The graph set pushed to /activity belongs on /stats
+(the user's call, confirmed: graphs only, placed at the top of the
+page).
+
+**Rationale.** /activity is a request browser (in-flight, table,
+captures); the graphs are aggregate window analytics — Stats is the
+analytics home (model rollups, tools & MCP). Moving the card gives
+each tab a single identity.
+
+**Change.**
+
+- `stats.js`: mounts `ActivityGraphs` at the top (above the summary
+  card), destroys it on page teardown. No peer scoping — the fleet
+  drill-down links still land on the activity table.
+- `activity.js`: graphs card removed; no overview/diagnostics fetches
+  anymore; the speed-histograms toggle coupling with the graphs menu
+  is gone (histograms always render in the activity summary card).
+- `activityGraphs.js`: SECTION_DEFS drops the "histograms"
+  pseudo-entry (its only consumer was the removed activity coupling);
+  the graphs menu now lists the 10 real sections. Doc comment updated
+  to Stats tab.
+
+**Tests.** Selftest: the stats active/inactive group gains an
+assertion that the graphs card mounts above the summary; the fleet
+drill-down group now asserts the activity page does NOT fetch
+overview/diagnostics and still sends peer+model on the list request;
+the graphs component group (window switcher, menu hide/restore) is
+mount-level and unchanged — 192/192 on a fresh server. Verified the
+new layout with a mocked-stats screenshot (graphs lead, tables and
+Tools & MCP below).
+
+**Commands.**
+
+    go build -o build/llama-swap . ; ui-selftest   # 192/192 fresh server
+    python3 scripts/dev/fleet-screenshot.py …      # stats check inline in session
+
+---
+
 ## 2026-12-24 — Fleet UI redesign (sparkDash visual language)
 
 **Request.** The fleet page read as a mess next to sparkDash's

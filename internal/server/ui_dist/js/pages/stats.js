@@ -9,6 +9,7 @@ import { compactNumbers, currencyPref, defaultRatesPref, inrPerUsdPref, showCost
 import { formatCompactNumber } from "../util/format.js";
 import { estimateCostUSD, formatCost, resolveRates } from "../util/pricing.js";
 import { models } from "../api.js";
+import { ActivityGraphs } from "../components/activityGraphs.js";
 
 const nf = new Intl.NumberFormat();
 
@@ -56,6 +57,9 @@ export function StatsPage() {
     <div class="page page-stats">
       <h2 class="stats-heading">Model Usage Stats</h2>
 
+      <!-- Window graphs lead the page: the analytics view first, tables below -->
+      <div data-graphs></div>
+
       <!-- Summary row -->
       <div class="stats-summary card" data-summary></div>
 
@@ -91,6 +95,10 @@ export function StatsPage() {
   `);
 
   const summaryEl = root.querySelector("[data-summary]");
+  // Window graphs at the top (moved from the Activity tab): the analytics
+  // view first, model tables and Tools & MCP below.
+  const graphs = ActivityGraphs();
+  root.querySelector("[data-graphs]").appendChild(graphs.el);
   const timespanEl = root.querySelector("[data-timespan]");
   const theads = [...root.querySelectorAll("thead")];
   const activeWrap = root.querySelector("[data-active-wrap]");
@@ -513,6 +521,7 @@ export function StatsPage() {
     el: root,
     destroy() {
       cleanupAll(subs);
+      graphs.destroy();
     },
   };
 }

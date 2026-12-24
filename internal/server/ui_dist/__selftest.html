@@ -981,6 +981,13 @@
             expect(page.el.querySelector("[data-inactive-count]").textContent).toContain("(1)");
             expect(page.el.querySelector("[data-inactive-wrap]").style.display).toBe("");
           });
+          await atest("window graphs lead the stats page (moved from Activity)", () => {
+            const graphsMount = page.el.querySelector("[data-graphs]");
+            expect(graphsMount.querySelector(".activity-graphs")).toBeTruthy();
+            // the graphs card sits before the summary card in the DOM
+            const summary = page.el.querySelector("[data-summary]");
+            expect(!!(graphsMount.compareDocumentPosition(summary) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+          });
           page.destroy();
           page.el.remove();
           window.fetch = realFetch;
@@ -1381,12 +1388,14 @@
             }
           };
           await settle();
-          await atest("activity page pins table and graphs to the hash's peer/model", () => {
+          await atest("activity page pins the table to the hash's peer/model", () => {
             const list = requested.find((u) => u.includes("/api/metrics/activity"));
             expect(list).toContain("peer=box-a");
             expect(list).toContain("model=model_a");
-            const overview = requested.find((u) => u.includes("/api/metrics/overview"));
-            expect(overview).toContain("peer=box-a");
+            // the window graphs moved to the Stats tab; the activity page
+            // must not fetch their endpoints anymore
+            expect(requested.some((u) => u.includes("/api/metrics/overview"))).toBe(false);
+            expect(requested.some((u) => u.includes("/api/metrics/diagnostics"))).toBe(false);
             // the table names its scope so a shared URL's filter is visible
             expect(page.el.querySelector(".activity-table-title").textContent).toContain("box-a");
             expect(page.el.querySelector(".activity-table-title").textContent).toContain("model_a");

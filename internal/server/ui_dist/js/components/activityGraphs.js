@@ -1,4 +1,5 @@
 // Activity graphs: window overview + model diagnostics charts for the
+// Stats tab. Vanilla port of upstream's ActivityView/ActivityGraphs/
 // Activity page. Vanilla port of upstream's ActivityView/ActivityGraphs/
 // ActivityTokenHeatmap/ActivityDiagnosticGraphs Svelte components (#1435).
 // Data comes from /api/metrics/overview and /api/metrics/diagnostics; the
@@ -31,7 +32,6 @@ export const graphSectionsHidden = persistent("activity-graph-hidden", []);
 if (!Array.isArray(graphSectionsHidden.get())) graphSectionsHidden.set([]);
 
 const SECTION_DEFS = [
-  { key: "histograms", label: "Speed histograms" },
   { key: "requests", label: "Requests" },
   { key: "tokens", label: "Tokens" },
   { key: "latency", label: "Request latency" },

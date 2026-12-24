@@ -11,6 +11,16 @@ Long-form entries with full context live in
 ## [Unreleased]
 
 ### Changed
+- **Window graphs moved from Activity to Stats** (top of the page):
+  the requests/tokens/latency/heatmap/model-share/ratios/prompt/
+  routes/tasks/per-model diagnostics card (with its 1h–30d window
+  switcher and model chips) now leads the Stats tab above the model
+  tables and Tools & MCP, making Stats the analytics home. /activity
+  becomes a focused request browser: totals summary, in-flight
+  requests, and the table. The graphs card no longer fetches anything
+  on /activity, and the graphs menu drops its "Speed histograms"
+  entry, which only existed to toggle the activity summary card's
+  histograms (those now always render there).
 - **Fleet tab redesign** (sparkDash-inspired): peer cards now use
   labeled metric bars (label + value + hue-coded proportion bar +
   inline trend sparkline) instead of bordered sparkline boxes; a big
