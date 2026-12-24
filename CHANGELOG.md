@@ -11,6 +11,13 @@ Long-form entries with full context live in
 ## [Unreleased]
 
 ### Changed
+- **Percentile jargon replaced with plain words**: per-model
+  diagnostics on Stats show "typical 13.2s · slowest 5% 15.9s ·
+  3 requests" (human-formatted durations via `formatDuration`, full
+  explanation on hover) instead of "p50 13231ms · p95 15895ms (3)".
+  The Request latency chart caption says the same in words, and
+  prompt-size ranges read "100–900" with an "80% of requests ran
+  between …" tooltip.
 - **Stats tab restructure**: the summary card leads, with a section
   nav under the heading (Overview / Graphs / Models / Tools & MCP)
   that scrolls to each section. The window graphs card below the

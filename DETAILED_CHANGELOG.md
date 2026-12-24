@@ -5,6 +5,28 @@ High-level summaries live in [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
+## 2026-12-24 — Percentile jargon → plain words on the Stats graphs
+
+**Request.** The per-model diagnostics footer read "p50 13231ms ·
+p95 15895ms (3)" — unexplained jargon and ugly raw numbers.
+
+**Change.** activityGraphs.js: model cards now read "typical 13.2s ·
+slowest 5% 15.9s · 3 requests" (formatDuration from util/format.js,
+sub-second ms kept), with a hover tooltip explaining both values; the
+Request latency chart caption states the same in words and its
+tooltip labels say "typical" / "slowest 5%"; the prompt-size table's
+context reads "100–900" with a per-cell tooltip ("Typical 400 prefill
+tok/s — 80% of requests ran between 100 and 900 tok/s"). The unused
+speedLine helper was removed. Variable names keep the percentile
+terms (developer-facing); no user-facing p50/p95/p10/p90 remains in
+the graphs card. Verified via playwright with a 13231ms fixture.
+
+**Tests.** Selftest 193/193 (no assertions touched those strings);
+playwright checks: model-lat text + tooltip, latency caption, pt-cell
+tooltips.
+
+---
+
 ## 2026-12-24 — Stats tab: section nav, summary on top, collapsible reordered graphs
 
 **Request.** /stats had "too many things": add section jump buttons,

@@ -6,6 +6,7 @@
 // component fetches both for its window/model selection and re-renders.
 import { el, escapeHtml, cleanupAll, on } from "../dom.js";
 import { persistent } from "../store.js";
+import { formatDuration } from "../util/format.js";
 import { getActivityOverview, getActivityDiagnostics } from "../api.js";
 
 const nf = new Intl.NumberFormat();
@@ -404,12 +405,6 @@ export function ActivityGraphs({ peer = "" } = {}) {
 
   // ── diagnostics sections ──────────────────────────────────────────────────
 
-  function speedLine(label, s, unit) {
-    if (!s || s.samples === 0) return `<div class="ag-dim">${label}: no samples</div>`;
-    return `<div class="ag-speed-row"><span class="ag-bar-label">${label}</span>` +
-      `<span class="ag-speed-vals">p10 <strong>${s.p10.toFixed(0)}</strong> · p50 <strong>${s.p50.toFixed(0)}</strong> · p90 <strong>${s.p90.toFixed(0)}</strong> ${unit} <span class="ag-dim">(${nf.format(s.samples)} samples)</span></span></div>`;
-  }
-
   function statusGroups(title, groups) {
     if (!groups || groups.length === 0) return "";
     const rows = groups.map((g) => {
@@ -437,15 +432,16 @@ export function ActivityGraphs({ peer = "" } = {}) {
       barRow("Reasoning", sumNum((b) => b.reasoning.numerator), reasonDen, "#f59e0b", "reasoning tokens / output tokens"),
     ].join("");
 
-    // latency over the window: p50/p95 lines per bucket with latency data.
+    // latency over the window: typical (median) vs slowest-5% per bucket,
+    // in plain words — no percentile jargon on the page.
     const lat = diagnostics.buckets.filter((b) => b.latency);
     let latency = "";
     if (lat.length > 0) {
       latency = section("Request latency", timelineSVG(
         lat.map((b) => ({ start: b.start, requests: b.latency.p50_ms })),
-        bs, (b) => b.requests, "ms p50",
-        { mode: "ghost", pick: (b) => (b.latency ? b.latency.p95_ms : 0), label: "ms p95" },
-      ) + `<div class="ag-dim">ms per request; the translucent bar behind each p50 bar is p95</div>`);
+        bs, (b) => b.requests, "ms typical",
+        { mode: "ghost", pick: (b) => (b.latency ? b.latency.p95_ms : 0), label: "slowest 5%" },
+      ) + `<div class="ag-dim">Time per request. Each bar is the typical request; the pale bar behind it is how long the slowest 5% took.</div>`);
     }
 
     // prompt sizes with prefill/decode speeds: a compact table — one row
@@ -460,8 +456,13 @@ export function ActivityGraphs({ peer = "" } = {}) {
       const maxD = Math.max(...sizeRows.map((p) => (p.decode?.samples ? p.decode.p50 : 0)), 1e-9);
       const speedCell = (label, s, max, hue) => {
         const on = (s?.samples ?? 0) > 0;
-        const ctx = on ? `p10 ${s.p10.toFixed(0)} · p90 ${s.p90.toFixed(0)}` : "—";
-        return `<td class="ag-pt-cell"><div class="ag-pt-line"><span class="ag-pt-val">${on ? compact(s.p50) : "—"}</span>` +
+        // "typical" is the median (p50); the dim context is the 10th–90th
+        // percentile range, spelled out in the tooltip.
+        const ctx = on ? `${Math.round(s.p10)}–${Math.round(s.p90)}` : "—";
+        const tip = on
+          ? `Typical ${Math.round(s.p50)} ${label} tok/s — 80% of requests ran between ${Math.round(s.p10)} and ${Math.round(s.p90)} tok/s`
+          : `No ${label} samples in this size range`;
+        return `<td class="ag-pt-cell" title="${escapeHtml(tip)}"><div class="ag-pt-line"><span class="ag-pt-val">${on ? compact(s.p50) : "—"}</span>` +
           `<div class="ag-pt-track"><div class="ag-pt-fill" style="width:${on ? ((s.p50 / max) * 100).toFixed(1) : 0}%;background:${hue}"></div></div></div>` +
           `<span class="ag-pt-ctx">${escapeHtml(ctx)}</span></td>`;
       };
@@ -477,17 +478,22 @@ export function ActivityGraphs({ peer = "" } = {}) {
         `<table class="ag-pt-table"><thead><tr><th>Size</th><th>Prefill tok/s</th><th>Decode tok/s</th><th>Samples</th></tr></thead><tbody>${rows}</tbody></table>`);
     }
 
-    // per-model cards.
+    // per-model cards. Latency in plain words: "typical" is the median
+    // request, "slowest 5%" the p95 — with a tooltip spelling it out.
     const cards = (diagnostics.models ?? []).map((m, i) => {
-      const lat = m.latency
-        ? `p50 ${m.latency.p50_ms.toFixed(0)}ms · p95 ${m.latency.p95_ms.toFixed(0)}ms (${nf.format(m.latency.samples)})`
+      const hasLat = m.latency && m.latency.samples > 0;
+      const lat = hasLat
+        ? `typical ${formatDuration(m.latency.p50_ms, { precision: 1, subSecondMs: true })} · slowest 5% ${formatDuration(m.latency.p95_ms, { precision: 1, subSecondMs: true })} · ${nf.format(m.latency.samples)} requests`
         : "no latency data";
+      const latTitle = hasLat
+        ? "Half of the requests were faster than the typical time; the slowest 5% took at least the second value. Percentiles are computed per bucket by the model's server where reported."
+        : "";
       return `<div class="ag-model-card"><div class="ag-model-name">` +
         `<span class="ag-dot" style="background:${modelColor(i)}"></span>${escapeHtml(m.model)}</div>` +
         barRow("Cache hit", m.cache.numerator, m.cache.denominator, "#10b981", "cached input tokens / input tokens") +
         barRow("Draft", m.draft.numerator, m.draft.denominator, "#8b5cf6", "draft tokens / output tokens") +
         barRow("Reasoning", m.reasoning.numerator, m.reasoning.denominator, "#f59e0b", "reasoning tokens / output tokens") +
-        `<div class="ag-model-lat">${lat}</div></div>`;
+        `<div class="ag-model-lat"${latTitle ? ` title="${escapeHtml(latTitle)}"` : ""}>${escapeHtml(lat)}</div></div>`;
     }).join("");
 
     return {

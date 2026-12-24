@@ -4,7 +4,9 @@
 
 /stats had "too many things": add section jump buttons, keep the
 summary at the top, reorder graph sections, rethink the prompt-size
-representation, make the graphs card collapsible.
+representation, make the graphs card collapsible. Follow-up: the
+per-model diagnostics footer "p50 13231ms · p95 15895ms (3)" is
+unexplained jargon with ugly raw numbers.
 
 ## Change
 
@@ -30,6 +32,10 @@ collapsed states reviewed; semgrep/gitleaks clean.
 
 ## Notes
 
+- Percentile wording: per-model cards / latency chart / prompt table
+  now say "typical" and "slowest 5%" with hover explanations instead
+  of p50/p95/p10/p90 (formatDuration reused for human durations);
+  verified with a 13231ms fixture → "typical 13.2s".
 - Test harness: the custom expect has no `.not` (use boolean toBe);
   the selftest page loads no stylesheet, so getComputedStyle
   assertions are meaningless there — assert classes/persistence, and
