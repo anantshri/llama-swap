@@ -5,6 +5,33 @@ High-level summaries live in [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
+## 2026-12-24 — Back-to-top floating button
+
+**Request.** Any page that scrolls beyond a viewport should have a
+bottom-right control to jump back to the top.
+
+**Change.** New app-level module `components/backToTop.js`, initialized
+once in `main.js` `startApp()`: a fixed circular button (bottom-right,
+theme-var styled, 70 z-index) that appears after ~400px of scrolling
+and smooth-scrolls the scroll host to the top. Hidden at the top and
+on pages that never overflow.
+
+Two environment facts the first version got wrong (caught by the new
+selftest): (1) the app scrolls the `.app-main` container — a 100vh
+shell with `overflow: auto` — not the window, so the listener targets
+that element (falling back to the document); (2) document-level
+scrolling fires its scroll event on `document`, not on
+`document.scrollingElement`. The selftest group constructs the button
+directly (the selftest page never boots the app shell) and inserts a
+temporary 2500px spacer, because earlier groups remove their
+components and leave the page unscrollable — `scrollTo(1200)` would
+clamp to 0 and the button would never appear.
+
+**Tests.** Selftest: hidden at top → visible after scrolling → click
+returns `scrollTop < 50` → hides again. 194/194 on a fresh server.
+
+---
+
 ## 2026-12-24 — Percentile jargon → plain words on the Stats graphs
 
 **Request.** The per-model diagnostics footer read "p50 13231ms ·

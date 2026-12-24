@@ -60,6 +60,7 @@
       import { StatsPage } from "/ui/js/pages/stats.js";
       import { FleetPage } from "/ui/js/pages/fleet.js";
       import { ActivityPage } from "/ui/js/pages/activity.js";
+      import { initBackToTop } from "/ui/js/components/backToTop.js";
       import { ActivityTable } from "/ui/js/components/activityTable.js";
       import { ActivityGraphs } from "/ui/js/components/activityGraphs.js";
       import { observable } from "/ui/js/store.js";
@@ -1622,6 +1623,40 @@
           graphs.destroy();
           graphs.el.remove();
           window.fetch = realFetch;
+        }
+
+        group("back-to-top button");
+        {
+          // The selftest page never boots the app shell, so construct the
+          // button the way main.js does. Groups before this one removed
+          // their components — give the page scrollable height for the
+          // test, then clean up.
+          initBackToTop();
+          const btn = document.getElementById("back-to-top");
+          const scroller = document.scrollingElement || document.documentElement;
+          const spacer = document.createElement("div");
+          spacer.style.height = "2500px";
+          document.body.appendChild(spacer);
+          const waitFor = async (pred) => {
+            for (let i = 0; i < 50 && !pred(); i++) {
+              await new Promise((r) => setTimeout(r, 20));
+            }
+          };
+          await atest("back-to-top appears after scrolling and returns to top", async () => {
+            expect(btn === null).toBe(false);
+            scroller.scrollTo({ top: 0 });
+            await waitFor(() => !btn.classList.contains("visible"));
+            expect(btn.classList.contains("visible")).toBe(false);
+            scroller.scrollTo({ top: 1200 });
+            await waitFor(() => btn.classList.contains("visible"));
+            expect(btn.classList.contains("visible")).toBe(true);
+            btn.click();
+            await waitFor(() => scroller.scrollTop < 50);
+            expect(scroller.scrollTop < 50).toBe(true);
+            await waitFor(() => !btn.classList.contains("visible"));
+          });
+          spacer.remove();
+          scroller.scrollTo({ top: 0 });
         }
 
         group("chat SSE — OpenAI chat/completions");

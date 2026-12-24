@@ -22,6 +22,7 @@ import { StatsPage } from "./pages/stats.js";
 import { FleetPage } from "./pages/fleet.js";
 import { currentPath } from "./router.js";
 import { initSessionGate } from "./signinGate.js";
+import { initBackToTop } from "./components/backToTop.js";
 import { apiFetch, onLoginRequired, renewOnActivity } from "./uiAuth.js";
 
 // /models/:id resolves the trailing segment as the model id.
@@ -93,6 +94,7 @@ function startApp() {
 
   initScreenWidth();
   initSystemThemeListener();
+  initBackToTop();
   enableAPIEvents(true);
   renewOnActivity();
   fetchVersionInfo().catch((err) => console.error(err));

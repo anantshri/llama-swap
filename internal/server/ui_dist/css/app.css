@@ -903,3 +903,29 @@ table td { padding: 0.5rem; }
 /* Tools & MCP stats (issue #30) */
 .stats-tools-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr)); gap: 1rem; align-items: start; }
 .stats-tools-sub { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--color-txtsecondary); margin: 0 0 0.35rem; }
+
+/* Back-to-top floating button (any page taller than a viewport) */
+.back-to-top {
+  position: fixed;
+  right: 1.4rem;
+  bottom: 1.4rem;
+  z-index: 70;
+  width: 2.6rem;
+  height: 2.6rem;
+  border-radius: 999px;
+  border: 1px solid var(--color-card-border, rgba(94, 82, 64, 0.12));
+  background: var(--color-surface, #fff);
+  color: var(--color-txtmain, #111);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.18);
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(8px);
+  transition: opacity 0.15s ease, transform 0.15s ease, visibility 0.15s, color 0.15s ease, border-color 0.15s ease;
+}
+.back-to-top svg { width: 1.05rem; height: 1.05rem; }
+.back-to-top.visible { opacity: 1; visibility: visible; transform: none; }
+.back-to-top.visible:hover { color: var(--color-accent, #4e9afe); border-color: var(--color-accent, #4e9afe); }

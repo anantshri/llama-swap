@@ -10,6 +10,11 @@ Long-form entries with full context live in
 
 ## [Unreleased]
 
+### Added
+- **Back-to-top button**: any page taller than a viewport shows a
+  floating button at the bottom-right once you scroll past ~400px;
+  clicking smooth-scrolls back to the top. App-level (one instance,
+  theme-aware, hides itself at the top and on short pages).
 ### Changed
 - **Percentile jargon replaced with plain words**: per-model
   diagnostics on Stats show "typical 13.2s · slowest 5% 15.9s ·
