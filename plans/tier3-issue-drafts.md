@@ -1,9 +1,12 @@
-# Tier 3 issue drafts (issue #36 follow-up)
+# Tier 3 ideas — aspirational, NOT the project roadmap
 
-Issue #36's sparkDash survey deferred six items to "bigger, separate
-issues". Tier 1 and Tier 2 are implemented; these drafts are ready to
-file with `gh issue create` once authenticated (or by hand). Suggested
-milestone for all: Backlog.
+These are sparkDash-inspired observations recorded for completeness
+during the issue #36 survey. **They are not ideas the project owner has
+for llama-swap and nothing here is planned.** Do not file these issues
+unless a real user asks for one; the sketches below exist only so an
+idea can be picked up cheaply if demand ever appears. The GPU clock/
+power-limit item at the bottom is a recorded wontfix rationale, not a
+plan.
 
 ---
 
@@ -161,10 +164,10 @@ Update: Tier 1 and Tier 2 are implemented on main.
   memory, VRAM, decode, req/min, err/min); totals gained an error
   count and per-minute request delta (`total_http_errors` exposed via
   /api/metrics/stats).
-- **Tier 3**: drafted as separate issues in
-  plans/tier3-issue-drafts.md (kiosk, alerting, integrations,
-  benchmarks, i18n — file them with gh issue create). GPU clock/power
-  control is not planned — see the wontfix rationale in the drafts.
+- **Tier 3**: not planned — the sparkDash-inspired leftovers are
+  recorded as aspirational ideas only (plans/tier3-issue-drafts.md,
+  do not file unless someone asks). GPU clock/power control is a
+  wontfix — see the rationale in the drafts.
 
 Remaining Tier 2 ideas not built: crosshair linking between charts and
 server-side p50/min/max precomputation (bands are computed client-side

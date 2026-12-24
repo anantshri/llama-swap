@@ -10,7 +10,23 @@ Long-form entries with full context live in
 
 ## [Unreleased]
 
+### Changed
+- **Peer names open the peer dashboard**: on the fleet tab, clicking a
+  peer's name opens its dashboard URL in a new tab. `/api/fleet` now
+  includes each peer's URL (operator grant only; embedded
+  `user:pass@` credentials are stripped — API keys are still never
+  sent to the browser).
+- **Fleet per-peer stats as count boxes**: the text run on each peer
+  card ("6.2k requests 43.7M in 2.1M out …") is now a row of small
+  bordered boxes — value over a tiny uppercase label (`req`, `in tok`,
+  `out tok`, `cached`, `t/s`).
 ### Added
+- **Dummy tool-call seeder** (`scripts/dev/seed-tool-stats.py`):
+  inserts plausible `/v1/chat/completions` activity rows and
+  `tool_calls` observations (offered + called, MCP-style tool names
+  grouped by the same convention the recorder uses) into a dev
+  activity database, so the Stats tab's Tools & MCP card can be
+  previewed without real tool traffic.
 - **Fleet history tiers + band charts** (issue #36 Tier 2): a
   background sampler stores one reading per peer per minute — GPU
   temp/util, memory/VRAM/disk, decode t/s and cumulative request/
@@ -56,8 +72,10 @@ Long-form entries with full context live in
   peer's recent performance history (last 40 ticks per series).
 - **Fleet tab** (issue #31): a new UI tab aggregating the configured
   peers. The backend (`GET /api/fleet`, operator grant) probes each peer's
-  `/api/version` server-side with a short timeout — peer API keys and proxy
-  URLs never reach the browser (a failed catalog fetch's error text can
+  `/api/version` server-side with a short timeout — peer API keys never
+  reach the browser; peer URLs are included (embedded userinfo stripped)
+  so operator clicks can open a peer's dashboard in a new tab
+  (a failed catalog fetch's error text can
   name the peer's host, same as the existing /api/peers endpoint) and
   classifies peers as live llama-swap,
   reachable upstream, or unreachable, and for live peers fetches their

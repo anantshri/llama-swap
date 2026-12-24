@@ -483,6 +483,11 @@ export function FleetPage() {
     return `<div class="fleet-chip"><span class="fleet-chip-value">${escapeHtml(value)}</span><span class="fleet-chip-label">${label}</span></div>`;
   }
 
+  // statBox renders one per-peer count box: value on top, tiny label below.
+  function statBox(value, label, title) {
+    return `<div class="fleet-stat" title="${escapeHtml(title)}"><span class="fleet-stat-value">${escapeHtml(value)}</span><span class="fleet-stat-label">${escapeHtml(label)}</span></div>`;
+  }
+
   function render(data) {
     const peers = data.peers ?? [];
     fleetPeerCount = peers.length;
@@ -578,11 +583,11 @@ export function FleetPage() {
 
         const detail = p.status === "live"
           ? `<div class="fleet-stats">
-              <span>${formatCompact(s.total_requests ?? 0)} requests</span>
-              <span>${formatCompact(s.total_input_tokens ?? 0)} in</span>
-              <span>${formatCompact(s.total_output_tokens ?? 0)} out</span>
-              <span>${formatCompact(s.total_cache_tokens ?? 0)} cached</span>
-              ${genSpeed ? `<span>${genSpeed.toFixed(1)} t/s</span>` : ""}
+              ${statBox(formatCompact(s.total_requests ?? 0), "req", "Requests")}
+              ${statBox(formatCompact(s.total_input_tokens ?? 0), "in tok", "Input tokens")}
+              ${statBox(formatCompact(s.total_output_tokens ?? 0), "out tok", "Output tokens")}
+              ${statBox(formatCompact(s.total_cache_tokens ?? 0), "cached", "Cached tokens")}
+              ${genSpeed ? statBox(genSpeed.toFixed(1), "t/s", "Decode speed") : ""}
             </div>`
           : p.status === "unreachable"
             ? `<div class="fleet-error">${escapeHtml(p.error || "unreachable")}</div>`
@@ -637,7 +642,9 @@ export function FleetPage() {
           <div class="card fleet-peer fleet-peer--${p.status}">
             <div class="fleet-peer-head">
               <span class="fleet-status fleet-status--${p.status}" title="${escapeHtml(p.status)}">${STATUS_LABEL[p.status] || escapeHtml(p.status)}</span>
-              <span class="fleet-id">${escapeHtml(p.id)}</span>
+              ${p.url
+                ? `<a class="fleet-id" href="${escapeHtml(p.url)}" target="_blank" rel="noopener noreferrer" title="Open ${escapeHtml(p.id)}'s dashboard (${escapeHtml(p.url)})">${escapeHtml(p.id)}</a>`
+                : `<span class="fleet-id">${escapeHtml(p.id)}</span>`}
               ${p.version ? `<span class="fleet-version">${escapeHtml(p.version)}</span>` : ""}
               <a class="fleet-activity-link" href="#/activity?peer=${encodeURIComponent(p.id)}" title="View this peer's request history">Activity</a>
             </div>

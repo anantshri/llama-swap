@@ -1057,6 +1057,7 @@
                 fetched_at: "2026-12-22T00:00:00Z",
                 peers: [
                   { id: "box-a", status: "live", kind: "llama-swap", version: "v1.2.3 (abcdef1)",
+                    url: "http://10.0.0.12:8080",
                     models: ["model_a", "model_b"],
                     performance: { enabled: true,
                       sys_stats: [
@@ -1117,7 +1118,7 @@
                     stats: { total_requests: 7, total_input_tokens: 1, total_output_tokens: 2, total_cache_tokens: 0, total_http_errors: 5,
                       models: [{ model: "big", avg_gen_speed: 30 }] } },
                   { id: "box-b", status: "upstream", models: ["relay/model"] },
-                  { id: "box-c", status: "unreachable", error: "dial tcp: refused" },
+                  { id: "box-c", status: "unreachable", error: "dial tcp: refused", url: "http://10.0.0.40:8080" },
                 ],
               }), { status: 200 }));
             }
@@ -1241,6 +1242,18 @@
             // loaded-model chips pin the model too
             expect(liveCard.querySelector(".fleet-loaded-model").getAttribute("href")).toBe("#/activity?peer=box-a&model=model_a");
           });
+          await atest("peer names open the peer dashboard in a new tab", () => {
+            const liveCard = [...page.el.querySelectorAll(".fleet-peer")][0];
+            const nameLink = liveCard.querySelector("a.fleet-id");
+            expect(nameLink.getAttribute("href")).toBe("http://10.0.0.12:8080");
+            expect(nameLink.getAttribute("target")).toBe("_blank");
+            expect(nameLink.getAttribute("rel")).toBe("noopener noreferrer");
+            expect(nameLink.textContent).toBe("box-a");
+            // unreachable peers link too, peers without a url stay plain text
+            const unreachable = [...page.el.querySelectorAll(".fleet-peer")][5];
+            expect(unreachable.querySelector("a.fleet-id").getAttribute("href")).toBe("http://10.0.0.40:8080");
+            expect([...page.el.querySelectorAll(".fleet-peer")][4].querySelector("a.fleet-id")).toBeNull();
+          });
           await atest("fleet totals gain error count and req/min delta chips", () => {
             const chips = [...page.el.querySelectorAll("[data-totals] .fleet-chip")].map((c) => [
               c.querySelector(".fleet-chip-label").textContent,
@@ -1252,6 +1265,21 @@
             // the req/min delta needs two rounds >= 30 s apart; the rapid
             // selftest refresh shows the placeholder, not a bogus rate
             expect(byLabel["Req/min"]).toBe("—");
+          });
+          await atest("fleet per-peer stats render as count boxes", () => {
+            const liveCard = [...page.el.querySelectorAll(".fleet-peer")][0];
+            const boxes = [...liveCard.querySelectorAll(".fleet-stat")].map((b) => [
+              b.querySelector(".fleet-stat-value").textContent,
+              b.querySelector(".fleet-stat-label").textContent,
+            ]);
+            // box-a reports no per-model speed, so no t/s box
+            expect(boxes).toEqual([["42", "req"], ["100", "in tok"], ["200", "out tok"], ["5", "cached"]]);
+            // hot-box reports avg_gen_speed: five boxes, t/s last
+            const hot = [...page.el.querySelectorAll(".fleet-peer")][3];
+            expect(hot.querySelectorAll(".fleet-stat").length).toBe(5);
+            const speed = hot.querySelectorAll(".fleet-stat")[4];
+            expect(speed.querySelector(".fleet-stat-value").textContent).toBe("30.0");
+            expect(speed.querySelector(".fleet-stat-label").textContent).toBe("t/s");
           });
           await atest("fleet history card renders band charts for the selected window", async () => {
             const settleBands = async () => {

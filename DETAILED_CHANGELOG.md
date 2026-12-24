@@ -5,14 +5,83 @@ High-level summaries live in [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
+## 2026-12-24 — Peer dashboard links on fleet cards
+
+**Request.** Clicking a peer's name on /fleet should open the peer's
+dashboard in a new tab (the proxy URLs exist in the peer config).
+
+**Change.** `/api/fleet` rows gain `url` — the peer's proxy URL with
+any embedded userinfo (`user:pass@`) stripped, so credentials never
+echo into a browser payload or an href (fleet.go `peerDashboardURL`).
+`fleet.js` renders the peer name as an `<a target="_blank"
+rel="noopener noreferrer">` when a URL exists; peers without one stay
+plain text. Exposure note: `/api/fleet` is operator-grant only and the
+operator configured these URLs anyway; API keys remain server-side.
+
+**Tests.** fleet_test.go: a peer with `http://user:hunter2@…` in its
+config asserts the password never appears in the body while the
+stripped URL does; the live peer's URL must be present. Selftest: name
+is a new-tab link with `noopener noreferrer`, unreachable peers link
+too, peers without a URL stay plain; 191/191 on a fresh server.
+gosec 0 x3 GOOS; semgrep/gitleaks clean. The unreleased CHANGELOG
+entry claiming "proxy URLs never reach the browser" was amended.
+
+**Commands.**
+
+    go test -run TestServer_Fleet ./internal/server/
+    gosec GOOS=linux/darwin/windows; aidc-scan
+    go build -o build/llama-swap . ; ui-selftest   # 191/191
+
+---
+
+## 2026-12-24 — Fleet stat boxes + Tools & MCP dummy-data seeder
+
+**Request.** (1) On /fleet, the per-peer stat line ("6.2k requests
+43.7M in 2.1M out 267.4M cached 41.3 t/s") should be smaller
+count-style boxes. (2) The Tools & MCP section wasn't showing — asked
+for dummy data to preview it.
+
+**Diagnosis.** (2) is not a regression: the Tools & MCP card lives on
+the **Stats tab** (`stats.js`, fetches `/api/metrics/tools?limit=20`)
+and renders a "No tool activity recorded yet" hint until real tool
+traffic is recorded — the instance simply had none.
+
+**Change.**
+
+- `fleet.js`/`newpages.css`: per-peer detail line is now a row of
+  `.fleet-stat` boxes (value over tiny uppercase label: req, in tok,
+  out tok, cached, t/s — the last only when the peer reports a
+  per-model speed). Selftest pins box values for box-a (4 boxes) and
+  hot-box (5 incl. 30.0 t/s).
+- `scripts/dev/seed-tool-stats.py` (python3 stdlib): appends dummy
+  activity rows (metered chat, mixed 200/429/500, local + peer routes,
+  token/timing realism) and `tool_calls` observations (offered + called
+  with MCP-style names grouped by the recorder's convention —
+  `mcp__server__tool` -> `mcp:server`, `prefix__tool` -> `prefix`, bare
+  -> `local`; targets mirroring `toolTarget`'s known-keys list).
+  Verified against a DB built from the repo's own migrations: the API's
+  exact aggregate queries return ranked data (91 called / 116 offered).
+
+**Commands.**
+
+    python3 scripts/dev/seed-tool-stats.py --db <store.path> [--requests 40] [--days 7]
+    go build -o build/llama-swap . && ui-selftest   # 190/190 fresh server
+
+**Verification.** 190/190 selftests on a verified-fresh server; full
+Go suite passes; semgrep/gitleaks clean (bandit not installed in this
+container; the script is stdlib-only, parameterized SQL, no shell).
+
+---
+
 ## 2026-12-23 — Fleet history tiers, band charts, error/delta chips (issue #36 Tier 2)
 
 **Request.** Issue #36's survey deferred three "medium" items behind
 server-side history: (4) metrics history tiers with a range switcher,
 (5) median + min/max band charts, (6) error counts and per-poll deltas
-instead of cumulative totals. Implemented all three; Tier 3 items were
-drafted as separate issues (`plans/tier3-issue-drafts.md`, gh not
-authenticated in this environment).
+instead of cumulative totals. Implemented all three. The Tier 3 items
+were recorded as **aspirational sparkDash-inspired ideas only — not the
+project's roadmap** (`plans/tier3-issue-drafts.md`); nothing was filed
+and none of them are planned.
 
 **Change.**
 

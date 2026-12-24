@@ -50,6 +50,11 @@ const (
 type FleetPeer struct {
 	ID     string `json:"id"`
 	Status string `json:"status"`
+	// URL is the peer's dashboard address with any userinfo (user:pass@)
+	// stripped: operators configured the URL themselves, but credentials
+	// embedded in it must never echo to a browser payload. Empty when the
+	// peer has no proxy URL.
+	URL string `json:"url,omitempty"`
 	// Kind is "llama-swap" for live peers, "" otherwise.
 	Kind string `json:"kind,omitempty"`
 	// Version is the peer's reported version string, when it is a llama-swap.
@@ -79,8 +84,9 @@ type FleetLoadedModel struct {
 	State string `json:"state"`
 }
 
-// FleetResponse is the /api/fleet payload. It never contains a peer's proxy
-// URL or API key.
+// FleetResponse is the /api/fleet payload. It never contains a peer's
+// API key; peer URLs are included (userinfo stripped) so the operator can
+// open a peer's dashboard from the fleet card.
 type FleetResponse struct {
 	FetchedAt time.Time   `json:"fetched_at"`
 	Peers     []FleetPeer `json:"peers"`
@@ -160,6 +166,7 @@ func (s *Server) fleetPeer(ctx context.Context, peerID string) FleetPeer {
 		row.Error = "peer has no proxy URL"
 		return row
 	}
+	row.URL = peerDashboardURL(*peerCfg.ProxyURL)
 
 	// Configured literal models plus catalog-discovered ones.
 	row.Models = s.cfg.PeerModelIDs(peerID)
@@ -206,6 +213,14 @@ func (s *Server) fleetPeer(ctx context.Context, peerID string) FleetPeer {
 		row.LoadedModels = fleetLoadedModels(loaded)
 	}
 	return row
+}
+
+// peerDashboardURL renders a peer's proxy URL without credentials: a peer
+// URL with embedded userinfo (http://user:pass@host) keeps its shape but
+// the credentials never reach the browser payload or a link's href.
+func peerDashboardURL(u url.URL) string {
+	u.User = nil
+	return u.String()
 }
 
 // fleetPerformanceTicks bounds how many history ticks per series the fleet

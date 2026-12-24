@@ -70,8 +70,9 @@ baseRows.Close() — fixed by explicit discard, not suppressed.
   to 00013). The first migration attempt wrote to the stale dir as
   00007 and silently didn't run — caught by the store test ("no such
   table"), moved to sqlite/migrations/00014.
-- Tier 3 is not implemented; the drafts file is ready for
-  `gh issue create` once authenticated.
+- Tier 3 is not implemented and not planned: the drafts file records
+  the sparkDash-inspired ideas as **aspirational only** — they are not
+  the project owner's ideas for llama-swap. Nothing to file.
 - Fresh-eyes review found and I fixed: (H1) dead/partial probes stored
   0 counters, so the next live round's rate spiked to the peer's whole
   lifetime count — now -1 sentinels + carry-forward baseline in the
